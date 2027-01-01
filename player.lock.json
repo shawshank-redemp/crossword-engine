@@ -1,0 +1,142 @@
+{
+  "locked_on": "2027-01-01",
+  "final": true,
+  "note": "FINAL LOCK, re-locked 2027-01-01: one-word ask, then a five-word backup ask, then the word-list fallback; word list sent when 3+ words have the right length. tests/test_player_lock.py checks these hashes.",
+  "player_py_sha256": "547a8541ad571e7f2d18a9439dc5ec69f597376f6a52f819cf9a340e302a6245",
+  "prompt_with_list_sha256": "8a764111c911524a2ebfec155edf99872970fac4bbc91966ce31b46047d69860",
+  "prompt_without_list_sha256": "089143260da5c0c9fa836018941ea6c8884019702e72cf11bfe702b464056179",
+  "settings": {
+    "model": "qwen2.5:7b",
+    "seed": 42,
+    "temperature": 0,
+    "timeout_seconds": 300,
+    "piece_sentences": 3,
+    "top_pieces": 3,
+    "headline_hits": 8,
+    "min_list": 3,
+    "personas": {
+      "sports_fan": [
+        "sports",
+        3
+      ],
+      "entertainment_fan": [
+        "entertainment",
+        4
+      ],
+      "current_affairs_fan": [
+        "current_affairs",
+        6
+      ]
+    },
+    "common_words": [
+      "about",
+      "after",
+      "again",
+      "against",
+      "also",
+      "and",
+      "are",
+      "been",
+      "before",
+      "being",
+      "between",
+      "but",
+      "came",
+      "come",
+      "could",
+      "did",
+      "does",
+      "during",
+      "even",
+      "every",
+      "for",
+      "from",
+      "had",
+      "has",
+      "have",
+      "headline",
+      "her",
+      "here",
+      "his",
+      "into",
+      "its",
+      "just",
+      "made",
+      "make",
+      "many",
+      "more",
+      "most",
+      "much",
+      "new",
+      "not",
+      "one",
+      "only",
+      "other",
+      "others",
+      "over",
+      "said",
+      "says",
+      "should",
+      "since",
+      "some",
+      "still",
+      "such",
+      "take",
+      "than",
+      "that",
+      "the",
+      "their",
+      "them",
+      "then",
+      "there",
+      "these",
+      "they",
+      "this",
+      "those",
+      "through",
+      "took",
+      "two",
+      "under",
+      "until",
+      "very",
+      "was",
+      "were",
+      "what",
+      "when",
+      "where",
+      "which",
+      "while",
+      "who",
+      "will",
+      "with",
+      "would"
+    ],
+    "word_kinds_cells": [
+      [
+        "sports",
+        "headline"
+      ],
+      [
+        "sports",
+        "article_only"
+      ],
+      [
+        "entertainment",
+        "headline"
+      ],
+      [
+        "entertainment",
+        "article_only"
+      ],
+      [
+        "current_affairs",
+        "headline"
+      ],
+      [
+        "current_affairs",
+        "article_only"
+      ]
+    ]
+  },
+  "settings_sha256": "0cc999b6ea3a0f58f66cd1dc2b0cc7f105d4ac0ce515c29a5817e4b385a5b103"
+}

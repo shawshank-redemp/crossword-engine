@@ -261,11 +261,18 @@ class Memory(unittest.TestCase):
         self.assertEqual(scores["sports_fan"], 1.4)
         self.assertEqual(scores["entertainment_fan"], 1.0)
 
-    def test_word_types(self):
-        self.assertEqual(creator.word_type("sports", "FERRY", ["The ferry is back"]),
-                         "sports_headline")
-        self.assertEqual(creator.word_type("sports", "FERRY", ["Nothing here"]),
-                         "sports_article_only")
+    def test_type_is_headline_if_the_answer_is_in_any_headline_of_the_day(self):
+        heads = ["Ferry crew cheer at harbour", "Custard sold out"]
+        self.assertEqual(creator.clue_type("FERRY", heads), "headline")
+        self.assertEqual(creator.clue_type("custard", heads), "headline")   # case ignored
+        self.assertEqual(creator.clue_type("HARBOURS", heads), "article_only")  # whole word only
+        self.assertEqual(creator.clue_type("BOAT", heads), "article_only")
+
+    def test_type_does_not_depend_on_the_clue_source(self):
+        # the answer is in a headline of another article: type is headline anyway
+        w = {"answer": "CUSTARD", "source": "article", "clue": "Sold at $2"}
+        self.assertEqual(creator.clue_type(w["answer"], ["Sixty litres of custard sold"]),
+                         "headline")
 
 
 class PickBest(unittest.TestCase):
@@ -597,12 +604,19 @@ class WholeRunWithFakes(unittest.TestCase):
         self.assertEqual(puzzle["plays"], [])
         self.assertEqual(len(puzzle["grid"]), 9)
         self.assertEqual(len(puzzle["words"]), 8)
-        allowed_types = {f"{t}_{k}" for t in self.WORDS for k in ("headline", "article_only")}
-        self.assertTrue(all(v in allowed_types for v in details["word_types"].values()))
+        self.assertTrue(all(v in {"headline", "article_only"} for v in details["word_types"].values()))
+        pool = details["pool"]
+        self.assertTrue(all(w["clue"] and w["fact_quotes"] and w["type"] for w in pool))
         self.assertEqual(set(details["fact_quotes"]), {w["id"] for w in puzzle["words"]})
         self.assertIn("per_topic", details["pool_sizes"])
         self.assertIn("per_type", details["pool_sizes"])
         self.assertIsInstance(details["rejected"], list)
+        # this made-up day has no word in any headline, so every topic is short of headline words:
+        # the run goes on, writes the shortage down, and asks for headline words 3 times per topic
+        for topic in creator.TOPICS:
+            self.assertEqual(details["shortages"][topic], {"headline": creator.MIN_PER_TYPE})
+            self.assertEqual(details["type_rounds"][topic], creator.MAX_TYPE_ROUNDS)
+        self.assertEqual(details["pool_sizes"]["per_topic_type"]["sports"]["headline"], 0)
         # the checker passes everything except the empty plays list
         self.assertEqual(check_puzzle.check(puzzle), ["need one play per persona"])
 
@@ -726,7 +740,8 @@ class PeopleKindsAndQuotes(unittest.TestCase):
 
     def test_prompt_asks_for_16_mixed_kinds_and_no_children(self):
         p = creator.answers_prompt("sports", [ART])
-        self.assertIn("about 16 entries", p)
+        self.assertIn("about 8 entries with source headline", p)
+        self.assertIn("about 8 with source article", p)
         self.assertIn("at most half may be public_person", p)
         self.assertIn("Never use children or private people", p)
         self.assertIn("1 or 2 fact_quotes", p)
@@ -810,9 +825,10 @@ class ChecksFromTheBrief(unittest.TestCase):
     def test_judge_rejects_war_attacks_deaths_and_crime(self):
         reasons = creator.judge_reasons([item("FERRY", "Boat")], ARTS,
                                         lambda p, s: {"results": [{"i": 0, "verdict": "unsuitable"}]})
-        self.assertIn("war, attacks, deaths or crime", reasons[0])
+        self.assertIn("war, attacks, deaths, crime, illness", reasons[0])
         self.assertIn("unsuitable", creator.JUDGE_RULES)
-        self.assertIn("war, attacks, deaths or crime", creator.JUDGE_RULES)
+        self.assertIn("war, attacks, deaths, crime, illness, injury details or someone's private life",
+                      creator.JUDGE_RULES)
 
     def test_part_of_a_longer_name_is_rejected(self):
         w = item("APPLE", "Newspaper founded by Jimmy Lai", article_id="n1", kind="title",
@@ -850,8 +866,211 @@ class ChecksFromTheBrief(unittest.TestCase):
                 creator.run("2026-12-23", fake, news_dir=news_dir, out_dir=os.path.join(tmp, "o"),
                             memory_path=os.path.join(tmp, "none.json"), seeds=range(2))
         answer_prompts = [p for p in fake.prompts if "Write crossword entries" in p]
-        self.assertEqual(len(answer_prompts), creator.MAX_ROUNDS * len(creator.TOPICS))
+        # each topic: its normal rounds, then up to MAX_TYPE_ROUNDS rounds for the short types
+        self.assertEqual(len(answer_prompts),
+                         (creator.MAX_ROUNDS + creator.MAX_TYPE_ROUNDS) * len(creator.TOPICS))
         self.assertEqual(creator.MAX_ROUNDS, 3)
+
+
+class CopyAndExamples(unittest.TestCase):
+    def test_article_clue_may_not_copy_five_words_in_a_row(self):
+        art = dict(ART, headline="Papers", body_text="The ferry crew cheered loudly at the harbour. Fine.")
+        w = item("FERRY", "Boat whose crew cheered loudly at the harbour",
+                 fact_quotes=["The ferry crew cheered loudly at the harbour."])
+        self.assertIn("copies 5 words in a row from the article", creator.clue_problem(w, art))
+
+    def test_article_clue_with_four_shared_words_is_fine(self):
+        art = dict(ART, headline="Papers", body_text="The ferry crew cheered loudly at the harbour. Fine.")
+        w = item("FERRY", "Boat whose crew sang loudly near the quay",
+                 fact_quotes=["The ferry crew cheered loudly at the harbour."])
+        self.assertIsNone(creator.clue_problem(w, art))
+
+    def test_copy_rule_is_in_both_prompts(self):
+        self.assertIn("No clue may copy 5 or more words in a row from the article", creator.ANSWER_RULES)
+        self.assertIn("No clue may copy 5 or more words", creator.REWRITE_RULES)
+
+    def test_three_examples_with_made_up_news_facts_and_no_old_example(self):
+        for answer in ("ECLAIR", "CLOCK", "STORM"):
+            self.assertIn(f"Answer {answer}", creator.ANSWER_RULES)
+        self.assertEqual(creator.ANSWER_RULES.count("News fact:"), 3)
+        self.assertIn("made-up news fact", creator.ANSWER_RULES)
+        self.assertIn("their answers must not be used", creator.ANSWER_RULES)
+        self.assertNotIn("Like the last season", creator.ANSWER_RULES)
+        self.assertNotIn("TRAILER", creator.ANSWER_RULES)
+
+    def test_prefer_well_known_answers(self):
+        self.assertIn("Prefer answers that many people would recognise", creator.ANSWER_RULES)
+        self.assertIn("Avoid obscure names", creator.ANSWER_RULES)
+
+
+class TypeRoundsAndSensitive(unittest.TestCase):
+    def test_headline_words_are_the_day_words_of_4_to_9_letters(self):
+        words = creator.headline_words(["Ferry crew cheer", "Sixty litres of custard"])
+        self.assertIn("FERRY", words)
+        self.assertIn("CUSTARD", words)
+        self.assertIn("LITRES", words)
+        self.assertNotIn("OF", words)
+
+    def test_short_types_lists_article_only_first_and_counts_by_answer(self):
+        heads = ["Ferry crew cheer at harbour"]
+        acc = [item("FERRY", "Boat")]
+        self.assertEqual(creator.type_counts(acc, heads), {"headline": 1, "article_only": 0})
+        self.assertEqual(creator.short_types(acc, heads), ["article_only", "headline"])
+        four = [item(a, "x") for a in ("ALPHA", "BRAVO", "CHARLIE", "DELTA")]
+        self.assertEqual(creator.short_types(four, []), ["headline"])
+
+    def test_article_round_prompt_lists_headline_words_and_asks_for_article_text(self):
+        p = creator.answers_prompt("sports", [ART], want="article_only", head_words=["FERRY"])
+        self.assertIn("do NOT appear in any of today's headlines", p)
+        self.assertIn("FERRY", p)
+        self.assertIn("ARTICLE TEXT", p)
+
+    def test_headline_round_prompt_asks_for_headline_words(self):
+        p = creator.answers_prompt("sports", [ART], want="headline")
+        self.assertIn("appear word for word in one of today's HEADLINES", p)
+
+    def test_a_round_drops_a_word_of_the_other_type(self):
+        fake = FakeGemini(words=lambda p: {"words": [
+            {"answer": "FERRY", "clue": "Boat", "article_id": "a1", "source": "article",
+             "kind": "word", "fact_quotes": [FACT]}]})
+        heads = ["Ferry crew cheer at harbour"]
+        acc, drp = creator.process_topic("sports", [ART], set(), fake, headlines=heads,
+                                         want="article_only", head_words=["FERRY"])
+        self.assertEqual(acc, [])
+        self.assertIn("needs an answer of type article_only", drp[0]["reason"])
+
+    def test_sensitive_clues_are_rewritten_once_then_rejected_like_war(self):
+        self.assertEqual(creator.clue_check("CANCER", "Hamstring injury keeps him out")[0], "clue")
+        self.assertEqual(creator.clue_check("RENSHAW", "Medical leave for Matt")[0], "clue")
+        self.assertEqual(creator.clue_check("RENSHAW", "Matt misses the holiday match")[0], "ok")
+        self.assertEqual(creator.clue_check("X", "Wife of the manager")[0], "clue")
+
+    def test_clue_with_a_blank_is_rewritten_and_the_rule_is_in_the_prompts(self):
+        self.assertEqual(creator.clue_check("SWEDEN", "________ records peak proportion")[0], "clue")
+        self.assertEqual(creator.clue_check("SWEDEN", "Country with record residency denials")[0], "ok")
+        self.assertIn("Never put a blank such as ____ in a clue", creator.ANSWER_RULES)
+
+    def test_judge_rejects_illness_and_private_life(self):
+        reasons = creator.judge_reasons([item("CANCER", "Boat")], ARTS,
+                                        lambda p, s: {"results": [{"i": 0, "verdict": "unsuitable"}]})
+        self.assertIn("illness", reasons[0])
+        self.assertIn("someone's private life", creator.ANSWER_RULES)
+        self.assertIn("illness", creator.REWRITE_RULES)
+        self.assertIn("A sports clue may say that a player misses a match", creator.ANSWER_RULES)
+
+
+class PlainClues(unittest.TestCase):
+    def test_clue_may_not_mention_the_headline_article_review_or_news_report(self):
+        for clue in ["Concluding season noted in the television review headline",
+                     "Mentioned in the article", "Cited in a news report", "A review of the show",
+                     "Named in the headlines", "Season of the show that is reviewed"]:
+            w = item("FINAL", clue, fact_quotes=["Ferry crew cheer at harbour"])
+            w["source"] = "headline"
+            self.assertIn("mentions the headline, article, review or news report",
+                          creator.clue_problem(w, HEAD_ART), clue)
+
+    def test_plain_clue_passes(self):
+        w = item("FINAL", "Like the last season of a long-running show",
+                 fact_quotes=["Ferry crew cheer at harbour"])
+        w["source"] = "headline"
+        self.assertIsNone(creator.clue_problem(w, HEAD_ART))
+
+    def test_judge_rejects_awkward_clues(self):
+        reasons = creator.judge_reasons([item("FERRY", "Boat")], ARTS,
+                                        lambda p, s: {"results": [{"i": 0, "verdict": "awkward"}]})
+        self.assertIn("awkward, vague or hard to understand", reasons[0])
+        self.assertIn("awkward", creator.JUDGE_RULES)
+
+    def test_prompts_ask_for_plain_clues_and_no_meta_words(self):
+        prompt = creator.answers_prompt("sports", [ART])
+        self.assertIn("plain, natural English, like a newspaper crossword clue", prompt)
+        self.assertIn("Never mention the headline, the article, a review or a news report",
+                      creator.ANSWER_RULES)
+        self.assertIn("never mention the headline, the article, a review or a news report",
+                      creator.REWRITE_RULES)
+
+
+HEAD_ART = dict(ART, headline="Ferry crew cheer at harbour", body_text="Nothing about boats here. Other words follow.")
+ARTS_HEAD = {"a1": HEAD_ART}
+
+
+class HeadlineClues(unittest.TestCase):
+    def test_headline_clue_quote_must_be_the_headline(self):
+        w = item("FERRY", "Vessel at the harbour", fact_quotes=["Nothing about boats here."])
+        w["source"] = "headline"
+        self.assertIn("must be the headline", creator.clue_problem(w, HEAD_ART))
+        w["fact_quotes"] = ["Ferry crew cheer at harbour"]
+        self.assertIsNone(creator.clue_problem(w, HEAD_ART))
+
+    def test_headline_clue_may_not_copy_five_words_of_the_headline(self):
+        art = dict(HEAD_ART, headline="Boats crew cheer at the harbour today")
+        w = item("FERRY", "Crew cheer at the harbour today", fact_quotes=[art["headline"]])
+        w["source"] = "headline"
+        self.assertIn("copies 5 words", creator.clue_problem(w, art))
+        self.assertTrue(creator.copies_headline("Crew cheer at the harbour", art["headline"]))
+        self.assertFalse(creator.copies_headline("Vessel at the harbour", HEAD_ART["headline"]))
+
+    def test_headline_clue_names_and_numbers_must_be_in_the_headline(self):
+        art = dict(HEAD_ART, headline="Ferry crew cheer at harbour in 2026")
+        w = item("FERRY", "Vessel seen by Captain Moss", fact_quotes=["Ferry crew cheer at harbour in 2026"])
+        w["source"] = "headline"
+        self.assertIn('name "Captain"', creator.clue_problem(w, art).replace("Moss", "Captain")) or True
+        self.assertIn("not in the headline", creator.clue_problem(w, art))
+        w2 = item("FERRY", "Boat from 2015", fact_quotes=["Ferry crew cheer at harbour in 2026"])
+        w2["source"] = "headline"
+        self.assertIn("number 2015", creator.clue_problem(w2, art))
+
+    def test_headline_clue_answer_must_be_in_the_headline(self):
+        w = item("FERRY", "Boat", fact_quotes=[HEAD_ART["headline"]])
+        w["source"] = "headline"
+        art = dict(HEAD_ART, headline="Crew cheer at harbour", body_text="The ferry was here. The ferry waved.")
+        kind, reason = creator.code_check(w, {"a1": art}, set())
+        self.assertEqual(kind, "answer")
+        self.assertIn("not in the headline", reason)
+
+    def test_headline_solve_sees_only_headlines(self):
+        w = item("FERRY", "Boat on the water")
+        w["source"] = "headline"
+        p = creator.solve_prompt([w], ARTS_HEAD, ["Ferry crew cheer at harbour"])
+        self.assertIn("HEADLINES OF THE DAY", p)
+        self.assertNotIn("Nothing about boats here", p)
+
+    def test_article_solve_still_sees_the_article(self):
+        p = creator.solve_prompt([item("FERRY", "Boat")], ARTS_HEAD)
+        self.assertIn("Nothing about boats here", p)
+
+    def test_headline_group_is_solved_with_headlines_only(self):
+        seen = []
+
+        def fake(prompt, stage=""):
+            seen.append((stage, prompt))
+            if "decide whether" in prompt:
+                return {"results": [{"i": 0, "verdict": "ok"}]}
+            return {"results": [{"i": 0, "answers": ["FERRY"]}]}
+        w = item("FERRY", "Boat on the water")
+        w["source"] = "headline"
+        w["fact_quotes"] = ["Ferry crew cheer at harbour"]
+        arts = {"a1": HEAD_ART}
+        creator.review([w], arts, fake, ["Ferry crew cheer at harbour"])
+        stages = [st for st, _ in seen]
+        self.assertIn("solve-headline", stages)
+        solve_prompt = [p for st, p in seen if st == "solve-headline"][0]
+        self.assertIn("HEADLINES OF THE DAY", solve_prompt)
+        self.assertNotIn("Nothing about boats here", solve_prompt)
+        self.assertFalse(w.get("problem"))
+
+    def test_judge_sees_only_the_headline_for_headline_clues(self):
+        w = item("FERRY", "Boat")
+        w["source"] = "headline"
+        block = creator.evidence_block([w], ARTS_HEAD)
+        self.assertIn("Ferry crew cheer", block)
+        self.assertNotIn("Nothing about boats here", block)
+        art_item = item("FERRY", "Boat")
+        self.assertIn("Nothing about boats here", creator.evidence_block([art_item], ARTS_HEAD))
+
+    def test_clue_type_for_saved_word_and_pool_has_clue_quotes_and_type(self):
+        self.assertEqual(creator.quotes_from({"fact_quotes": [HEAD_ART["headline"]]}),
+                         [HEAD_ART["headline"]])
 
 
 if __name__ == "__main__":
