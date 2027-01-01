@@ -24,7 +24,6 @@ LOG_JSON = "log.json"
 LOG_MD = "log.md"
 ALLOWED_OUTPUT = re.compile(r"memory\.json|memory_round_\d+\.json|log\.json|log\.md")
 TYPES = ("headline", "article_only")
-PRIOR_RIGHT, PRIOR_TRIED = 1, 2          # every fan x type starts at 1 right of 2 tried
 CLUE_PROBLEM_CHANCE = 0.65               # article_only miss: at or above this is a clue problem
 MAX_TIP_CALLS = 4                        # clue-problem misses sent to Gemini in one round
 TIPS_PER_ROUND = 2                       # at most this many new tips per round
@@ -102,30 +101,66 @@ def check_guard(memory):
 
 # ---------- memory ----------
 
+PRETEND_TRIES = 2                        # a box starts with 2 pretend tries at its fan's average
+
+
 def chances_of(counts):
-    return {fan: {t: round(counts[fan][t]["right"] / counts[fan][t]["tried"], 4) for t in TYPES}
-            for fan in creator.FANS}
+    """fan -> topic -> type -> chance. Only real plays are counted in memory. A box's chance is
+    (right + 2 * avg) / (tried + 2), where avg is that fan's own rate for the same kind of word
+    (all topics together): (right + 1) / (tried + 2). With no plays every chance is 0.5."""
+    chances = {}
+    for fan in creator.FANS:
+        avg = {}
+        for t in TYPES:
+            right = sum(counts[fan][topic][t]["right"] for topic in creator.TOPICS)
+            tried = sum(counts[fan][topic][t]["tried"] for topic in creator.TOPICS)
+            avg[t] = (right + 1) / (tried + 2)
+        chances[fan] = {}
+        for topic in creator.TOPICS:
+            chances[fan][topic] = {}
+            for t in TYPES:
+                box = counts[fan][topic][t]
+                value = (box["right"] + PRETEND_TRIES * avg[t]) / (box["tried"] + PRETEND_TRIES)
+                chances[fan][topic][t] = round(value, 4)
+    return chances
 
 
 def new_memory():
-    counts = {fan: {t: {"right": PRIOR_RIGHT, "tried": PRIOR_TRIED} for t in TYPES}
+    """An empty memory: every box has 0 right of 0 tried (only real plays are counted)."""
+    counts = {fan: {topic: {t: {"right": 0, "tried": 0} for t in TYPES}
+                    for topic in creator.TOPICS}
               for fan in creator.FANS}
     return {"rounds_done": 0, "counts": counts, "chances": chances_of(counts),
             "tips": {t: [] for t in creator.TOPICS}, "guard": guard_now()}
 
 
-def least_tried_type(memory):
-    """The word type tried fewest times by all fans together (training rounds prefer it)."""
-    totals = {t: sum(memory["counts"][f][t]["tried"] for f in creator.FANS) for t in TYPES}
-    return min(TYPES, key=lambda t: (totals[t], TYPES.index(t)))
+def least_tried_box(memory):
+    """The (topic, type) box tried fewest times by all fans together (training rounds prefer
+    it). Ties: TOPICS order, then TYPES order."""
+    totals = {(topic, t): sum(memory["counts"][f][topic][t]["tried"] for f in creator.FANS)
+              for topic in creator.TOPICS for t in TYPES}
+    return min(totals, key=lambda box: (totals[box],
+                                        creator.TOPICS.index(box[0]), TYPES.index(box[1])))
 
 
 # ---------- what a round's plays say ----------
 
-def outcomes(puzzle, details, plays):
+def article_topics(date, news_dir=None):
+    """article id -> topic for the day's news file ({} if it is not there)."""
+    path = os.path.join(news_dir or creator.NEWS_DIR, f"{date}.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return {a["id"]: a["topic"] for a in json.load(f).get("articles", [])}
+
+
+def outcomes(puzzle, details, plays, news_topics=None):
     """One entry per (fan, word the fan tried). A word counts once: right if solved in the end.
-    Words a fan never tried are not in the list."""
+    Words a fan never tried are not in the list. Each entry has its memory box's topic: the
+    word's topic, or the topic of its article when the word's own topic is not one of TOPICS."""
+    news_topics = news_topics or {}
     words = {w["id"]: w for w in puzzle["words"]}
+    article_of = {e["answer"]: e.get("article_id") for e in details.get("pool", [])}
     out = []
     for play in plays:
         tried = {}
@@ -133,8 +168,9 @@ def outcomes(puzzle, details, plays):
             tried.setdefault(a["word"], []).append(a["guess"])
         for wid, guesses in tried.items():
             w = words[wid]
+            topic = creator.box_topic(w["topic"], news_topics.get(article_of.get(w["answer"])))
             out.append({"fan": play["persona"], "word": wid, "answer": w["answer"],
-                        "clue": w["clue"], "topic": w["topic"],
+                        "clue": w["clue"], "topic": topic,
                         "type": details["word_types"][wid],
                         "news_line": w["source"]["title"],
                         "right": any(g == w["answer"] for g in guesses),
@@ -155,7 +191,7 @@ def reason_for_miss(outcome, chance_before):
 
 def count_outcomes(counts, outs):
     for o in outs:
-        c = counts[o["fan"]][o["type"]]
+        c = counts[o["fan"]][o["topic"]][o["type"]]
         c["tried"] += 1
         c["right"] += 1 if o["right"] else 0
 
@@ -168,9 +204,34 @@ TIP_PROMPT = (
     "CLUE: {clue}\nANSWER: {answer}\nWRONG GUESSES: {guesses}\nNEWS LINE: {news}\n"
     "A miss can happen by chance. If the clue is clear, say the clue was fine. "
     'Reply with JSON only: {{"verdict": "clue was fine"}}. Otherwise give ONE general tip about '
-    "writing clues, not about this one answer. Never use the answer or a name from the puzzle. "
+    "writing clues, not about this one answer: the tip says one specific thing to do or avoid when "
+    "writing a clue. Never use the answer or a name from the puzzle. "
     'Reply with JSON only: {{"verdict": "tip", "tip": "..."}}'
 )
+
+TIP_RETRY_PROMPT = (
+    "A crossword clue was solved wrongly by at least two solvers. A tip was written for it, but the "
+    "tip was rejected.\n"
+    "CLUE: {clue}\nANSWER: {answer}\nWRONG GUESSES: {guesses}\nNEWS LINE: {news}\n"
+    "REJECTED TIP: {bad}\nREASON FOR REJECTION: {reason}\n"
+    "Write ONE better general tip about writing clues that fixes that reason. The tip says one "
+    "specific thing to do or avoid when writing a clue. It is not about this one answer. Never use "
+    "the answer or a name from the puzzle. "
+    'Reply with JSON only: {{"verdict": "tip", "tip": "..."}}'
+)
+
+
+def ask_tip_again(group, bad, reason, ask):
+    """One better tip after a rejection, with the rejected tip and the reason. None if no tip."""
+    first = group[0]
+    reply = ask(TIP_RETRY_PROMPT.format(clue=first["clue"], answer=first["answer"],
+                                        guesses=", ".join(m["guess"] for m in group),
+                                        news=first["news_line"], bad=bad, reason=reason),
+                "learn-tip-retry", first["topic"])
+    if not isinstance(reply, dict) or str(reply.get("verdict", "")).lower() != "tip":
+        return None
+    tip = str(reply.get("tip", "")).strip()
+    return tip or None
 
 
 def ask_tip(group, ask):
@@ -286,12 +347,13 @@ def learn_round(out_dir, round_no, date, ask, memory_path=None):
         raise GuardError(f"memory has {memory['rounds_done']} rounds done; expected {round_no - 1}")
     before = json.loads(json.dumps(memory["chances"]))
 
-    outs = outcomes(puzzle, details, puzzle["plays"])
+    outs = outcomes(puzzle, details, puzzle["plays"], article_topics(date))
     misses = []
     for o in outs:
         if not o["right"]:
-            reason = reason_for_miss(o, before[o["fan"]][o["type"]])
-            misses.append(dict(o, reason=reason, chance_before=before[o["fan"]][o["type"]]))
+            chance_before = before[o["fan"]][o["topic"]][o["type"]]
+            reason = reason_for_miss(o, chance_before)
+            misses.append(dict(o, reason=reason, chance_before=chance_before))
 
     # clue problems: a tip is asked only when 2 or more fans missed the same word as a clue
     # problem, at most MAX_TIP_CALLS words a round. Every other miss is logged with no tip.
@@ -327,6 +389,45 @@ def learn_round(out_dir, round_no, date, ask, memory_path=None):
                 for topic, items in memory["tips"].items() for t in items]
     kept, rejected, review_calls = vet(existing + new_items, puzzle, ask)
     calls += review_calls
+
+    # one retry for each NEW tip that was rejected (by the code checks or the rule check): ask for
+    # one better tip, giving the reason. The retried tips are checked again; a tip rejected twice
+    # is not saved. Every step is logged in tip_retries.
+    retries, retry_log = [], []
+    for bad in [r for r in rejected if r["origin"] == "new"]:
+        if calls >= MAX_TIP_CALLS:
+            retry_log.append({"from_word": bad["from_word"], "first_tip": bad["text"],
+                              "first_reason": bad["reason"], "second_tip": None,
+                              "second_reason": None, "result": "no retry: call limit reached"})
+            continue
+        group = groups[bad["from_word"]]
+        calls += 1
+        second = ask_tip_again(group, bad["text"], bad["reason"], ask)
+        if second is None:
+            retry_log.append({"from_word": bad["from_word"], "first_tip": bad["text"],
+                              "first_reason": bad["reason"], "second_tip": None,
+                              "second_reason": None, "result": "no tip saved"})
+            continue
+        retries.append({"text": second, "topic": bad["topic"], "origin": "retry", "round": round_no,
+                        "backed_by": len(group), "from_word": bad["from_word"], "first_tip": bad["text"]})
+    if retries:
+        kept2, rejected2, rc = vet(retries, puzzle, ask)
+        calls += rc
+        for t in kept2:
+            retry_log.append({"from_word": t["from_word"], "first_tip": t["first_tip"],
+                              "first_reason": next(r["reason"] for r in rejected
+                                                   if r["text"] == t["first_tip"]),
+                              "second_tip": t["text"], "second_reason": None, "result": "saved"})
+        for t in rejected2:
+            retry_log.append({"from_word": t["from_word"], "first_tip": t["first_tip"],
+                              "first_reason": next(r["reason"] for r in rejected
+                                                   if r["text"] == t["first_tip"]),
+                              "second_tip": t["text"], "second_reason": t["reason"],
+                              "result": "no tip saved"})
+        kept += kept2
+        rejected += [dict(t, origin="retry") for t in rejected2]
+    for entry in retry_log:
+        print(f"  tip retry for {entry['from_word']}: {entry['result']}", flush=True)
     for it in over:
         rejected.append(dict(it, reason=f"more than {TIPS_PER_ROUND} new tips in one round",
                              origin="new"))
@@ -345,12 +446,14 @@ def learn_round(out_dir, round_no, date, ask, memory_path=None):
         "predicted_scores": details["predicted_scores"],
         "real_scores": {p["persona"]: p["words_solved"] for p in puzzle["plays"]},
         "misses": [{"fan": m["fan"], "word": m["word"], "answer": m["answer"], "type": m["type"],
+                    "topic": m["topic"],
                     "reason": m["reason"], "chance_before": m["chance_before"], "guess": m["guess"]}
                    for m in misses],
         "clue_notes": notes,
+        "tip_retries": retry_log,
         "chances_before": before, "chances_after": memory["chances"],
         "tips_added": [{"text": t["text"], "topic": t["topic"], "from_word": t["from_word"]}
-                       for t in new_items if t in kept],
+                       for t in new_items + retries if t in kept],
         "tips_rejected": [{"text": t["text"], "topic": t["topic"], "origin": t["origin"],
                            "reason": t["reason"]} for t in rejected],
         "tips_removed": [{"text": t["text"], "topic": t["topic"], "reason": t["reason"]}
@@ -386,13 +489,15 @@ def markdown(entries):
         lines.append("")
         lines.append("Misses:")
         for m in e["misses"]:
-            lines.append(f"- {m['fan']} {m['word']} ({m['type']}): {m['reason']}, "
+            lines.append(f"- {m['fan']} {m['word']} ({m['topic']} {m['type']}): {m['reason']}, "
                          f"chance before {m['chance_before']}, guess {m['guess'] or '(empty)'}")
         lines.append("")
-        lines.append("Chances before -> after:")
+        lines.append("Chances before -> after (18 boxes: fan, topic, type):")
         for f in creator.FANS:
-            for t in TYPES:
-                lines.append(f"- {f} {t}: {e['chances_before'][f][t]} -> {e['chances_after'][f][t]}")
+            for topic in creator.TOPICS:
+                for t in TYPES:
+                    lines.append(f"- {f} {topic} {t}: {e['chances_before'][f][topic][t]} -> "
+                                 f"{e['chances_after'][f][topic][t]}")
         lines.append("")
         for key, title in (("tips_added", "Tips added"), ("tips_rejected", "Tips rejected"),
                            ("tips_removed", "Tips removed")):

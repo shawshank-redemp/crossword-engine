@@ -8,7 +8,7 @@ Usage:
     python3 run.py --final DATE ID          one puzzle, saved as ID.json, with memory read-only
     python3 run.py --untrained DATE ID      the same with empty memory, in FOLDER/baseline/
 
-Each training round: creator builds the puzzle (preferring the least-tried word type), the
+Each training round: creator builds the puzzle (preferring the least-tried topic and word type), the
 player (player.py, locked) plays it, and learn.py learns from the plays and writes memory.json.
 Memory is written only at the end of a round, so a stopped round is simply done again.
 """
@@ -82,11 +82,11 @@ def run_rounds(dates, out, ask, ollama, news_dir, resume=False, reset=False, see
         except learn.GuardError as e:
             print(f"STOPPED: {e}")
             return 1
-        prefer = learn.least_tried_type(memory)
-        print(f"\n=== round {round_no}: news {date} (training; prefer {prefer} grids) ===")
+        prefer = learn.least_tried_box(memory)
+        print(f"\n=== round {round_no}: news {date} (training; prefer {prefer[0]} {prefer[1]} grids) ===")
         try:
             puzzle, details = creator.run(date, ask, news_dir=news_dir, out_dir=out,
-                                          memory_path=mem_path, prefer_type=prefer, seeds=seeds)
+                                          memory_path=mem_path, prefer_box=prefer, seeds=seeds)
             creator.print_summary(puzzle, details, details["seconds"])
             puzzle, _ = player.play_day(date, ask=ollama, puzzle_dir=out, news_dir=news_dir)
             for p in puzzle["plays"]:
@@ -115,7 +115,7 @@ def run_final(date, name, out, ask, news_dir, mem_path, seeds=creator.SEEDS):
     before = file_hash(mem_path)
     try:
         puzzle, details = creator.run(date, ask, news_dir=news_dir, out_dir=out,
-                                      memory_path=mem_path, prefer_type=None, name=name,
+                                      memory_path=mem_path, prefer_box=None, name=name,
                                       seeds=seeds)
     except creator.DailyLimitError as e:
         print(f"STOPPED: {e}")
@@ -131,17 +131,134 @@ def run_final(date, name, out, ask, news_dir, mem_path, seeds=creator.SEEDS):
     return 0
 
 
+COMPARE_TOP = 10          # each side plays its best this many grids of each day
+LAST_ALLOWED_DATE = "2026-12-25"   # never a later news date (the December 26 to 30 rounds are off)
+
+
+def puzzle_from_grid(date, g, name):
+    """A puzzle file (no plays) for one grid, in the same shape creator.run saves."""
+    return {
+        "puzzle_id": name, "news_date": date, "grid": g["grid"],
+        "words": [{"id": w["id"], "direction": w["direction"], "row": w["row"], "col": w["col"],
+                   "answer": w["answer"], "clue": w["clue"], "topic": w["topic"],
+                   "source": {"title": w["source_title"], "url": w["source_url"],
+                              "published_date": w["source_date"]}} for w in g["words"]],
+        "plays": [],
+    }
+
+
+def fan_distance(score):
+    """How far a fan score is from the band 5 to 6 (0 inside the band)."""
+    return max(0.0, 5 - score, score - 6)
+
+
+def compare_metrics(scores):
+    """The share of fan scores that are 5 or 6, and the average distance from 5 to 6."""
+    if not scores:
+        return {"fan_scores": 0, "share_5_or_6": None, "avg_distance_from_5_6": None}
+    return {"fan_scores": len(scores),
+            "share_5_or_6": round(sum(1 for s in scores if s in (5, 6)) / len(scores), 4),
+            "avg_distance_from_5_6": round(sum(fan_distance(s) for s in scores) / len(scores), 4)}
+
+
+def parse_pools(pairs):
+    """'DATE=FOLDER' pairs -> [(date, folder)]. Refuses any date on or after LAST_ALLOWED_DATE + 1."""
+    out = []
+    for item in pairs:
+        if "=" not in item:
+            raise SystemExit(f"--pools needs DATE=FOLDER pairs, got {item!r}")
+        date, folder = item.split("=", 1)
+        dt.date.fromisoformat(date)
+        if date > LAST_ALLOWED_DATE:
+            raise SystemExit(f"{date} is after {LAST_ALLOWED_DATE}: that news is not used")
+        out.append((date, folder))
+    return out
+
+
+def run_compare(pairs, memory_path, out, ollama, news_dir, seeds=creator.SEEDS, top=COMPARE_TOP):
+    """Trained vs untrained on the same word pools and the same grids. Each side takes its best
+    `top` grids for each day (closest fan scores to 5.5; ties: more crossings, then lowest seed),
+    and the player plays every one of them. Exploration is off: no least-tried preference."""
+    memory = read_memory_read_only(memory_path)
+    sides = {"trained": memory["chances"], "untrained": learn.new_memory()["chances"]}
+    records = []
+    for date, folder in parse_pools(pairs):
+        with open(os.path.join(folder, f"{date}.details.json"), encoding="utf-8") as f:
+            pool = json.load(f)["pool"]
+        grids, _ = creator.build_all_grids(pool, seeds)
+        grids, rule = creator.choose_grids(grids)
+        if not grids:
+            raise SystemExit(f"{date}: no grid without a clue leak from this pool")
+        print(f"=== {date}: {len(grids)} grids ({rule}) ===", flush=True)
+        for side, chances in sides.items():
+            for g in grids:
+                g["scores"] = creator.fan_scores(g["words"], chances)
+            best = sorted(grids, key=lambda g: (round(creator.distance(g["scores"]), 9),
+                                                -g["crossings"], g["seed"]))[:top]
+            for k, g in enumerate(best, 1):
+                name = f"{side}-{k:02d}"
+                puzzle_dir = os.path.join(out, date, name)
+                os.makedirs(puzzle_dir, exist_ok=True)
+                with open(os.path.join(puzzle_dir, f"{date}.json"), "w", encoding="utf-8") as f:
+                    json.dump(puzzle_from_grid(date, g, f"{date}-{name}"), f, ensure_ascii=False,
+                              indent=2)
+                played, _ = player.play_day(date, ask=ollama, puzzle_dir=puzzle_dir, news_dir=news_dir)
+                real = {p["persona"]: p["words_solved"] for p in played["plays"]}
+                records.append({"date": date, "side": side, "grid": name, "seed": g["seed"],
+                                "predicted": g["scores"], "real": real, "grid_rule": rule})
+                print(f"  {date} {name}: predicted {g['scores']} real {real}", flush=True)
+    summary = {}
+    for side in sides:
+        mine = [r for r in records if r["side"] == side]
+        fans = [v for r in mine for v in r["real"].values()]
+        summary[side] = dict(compare_metrics(fans), puzzles=len(mine),
+                             by_day={d: compare_metrics([v for r in mine if r["date"] == d
+                                                         for v in r["real"].values()])
+                                     for d in sorted({r["date"] for r in mine})})
+    result = {"top_per_day": top, "memory": memory_path, "exploration": "off",
+              "memory_guard_saved": memory.get("guard"), "memory_guard_now": learn.guard_now(),
+              "summary": summary, "records": records}
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "comparison.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    for side in sides:
+        m = summary[side]
+        print(f"{side:<10} puzzles {m['puzzles']:>3}  fan scores {m['fan_scores']:>3}  "
+              f"5 or 6: {m['share_5_or_6']}  avg distance from 5-6: {m['avg_distance_from_5_6']}")
+    return result
+
+
+def read_memory_read_only(path):
+    """The trained memory for the comparison. It is only read, never written, so the learning
+    guard (which stops learning when the fixed rules change) is not applied here; the memory's
+    guard values are reported in the output instead."""
+    if not os.path.exists(path):
+        raise SystemExit(f"no memory at {path}")
+    return learn.read_memory(path)
+
+
 def main(argv, ask=None, ollama=None, news_dir=creator.NEWS_DIR, seeds=creator.SEEDS):
     parser = argparse.ArgumentParser(description="Train the creator over rounds, or make a final puzzle.")
     parser.add_argument("--dates", nargs="+", default=DEFAULT_DATES, help="news dates, one per round")
-    parser.add_argument("--out", default=DEFAULT_OUT, help="output folder")
+    parser.add_argument("--out", default=None, help="output folder (default: training, or comparison with --compare)")
     parser.add_argument("--resume", action="store_true", help="continue after a stop")
     parser.add_argument("--reset", action="store_true", help="back up the old memory and start again")
     parser.add_argument("--final", nargs=2, metavar=("DATE", "ID"), help="one final puzzle")
     parser.add_argument("--untrained", nargs=2, metavar=("DATE", "ID"),
                         help="one puzzle with empty memory, in a baseline folder")
+    parser.add_argument("--compare", action="store_true",
+                        help="trained vs untrained on saved word pools; the player plays them (no Gemini)")
+    parser.add_argument("--memory", help="with --compare: the trained memory.json")
+    parser.add_argument("--pools", nargs="+", metavar="DATE=FOLDER",
+                        help="with --compare: a folder with DATE.details.json holding the word pool")
     args = parser.parse_args(argv)
-    out = out_folder(args.out)
+    if args.compare:
+        if not args.memory or not args.pools:
+            raise SystemExit("--compare needs --memory PATH and --pools DATE=FOLDER ...")
+        result = run_compare(args.pools, args.memory, out_folder(args.out or "comparison"),
+                             ollama or player.ollama_ask, news_dir, seeds)
+        return 0
+    out = out_folder(args.out or DEFAULT_OUT)
     if ask is None:
         key, model = creator.read_settings()
         ask = creator.make_ask(key, model)

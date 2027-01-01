@@ -36,9 +36,11 @@ def item(answer, clue, article_id="a1", fact_quotes=None, kind="word"):
 class FakeGemini:
     """Stands in for Gemini. Each stage can be replaced by a test. Counts the calls."""
 
-    def __init__(self, words=None, judge=None, solve=None, rewrite=None, solutions=None):
+    def __init__(self, words=None, judge=None, solve=None, rewrite=None, solutions=None, openbook=None):
         self.words, self.judge_fn, self.solve_fn, self.rewrite_fn = words, judge, solve, rewrite
         self.solutions = solutions or {}
+        self.openbook_fn = openbook
+        self.answer_of = {}          # clue text -> its answer, from the word and rewrite replies
         self.calls = collections.Counter()
         self.prompts = []
 
@@ -47,8 +49,19 @@ class FakeGemini:
         items = re.findall(r"ITEM i=(\d+) article_id=\S+ CLUE: (.*?) (?:ANSWER|LETTERS): ", prompt)
         if "Write crossword entries" in prompt:
             self.calls["answers"] += 1
-            return self.words(prompt) if self.words else {"words": []}
-        if "decide whether the clue is true" in prompt:
+            reply = self.words(prompt) if self.words else {"words": []}
+            for w in reply.get("words", []):
+                self.answer_of[w["clue"]] = w["answer"]
+            return reply
+        if "Using only the NEWS" in prompt:
+            self.calls["openbook"] += 1
+            if self.openbook_fn:
+                return self.openbook_fn(prompt)
+            results = []
+            for i, clue in re.findall(r"ITEM i=(\d+) CLUE: (.*?) LETTERS: ", prompt):
+                results.append({"i": int(i), "answer": self.answer_of.get(clue, "")})
+            return {"results": results}
+        if "Then decide the verdict" in prompt:
             self.calls["judge"] += 1
             if self.judge_fn:
                 return self.judge_fn(prompt)
@@ -58,14 +71,18 @@ class FakeGemini:
             if self.solve_fn:
                 return self.solve_fn(prompt)
             results = []
-            for i, clue in re.findall(r"ITEM i=(\d+) article_id=\S+ CLUE: (.*?) LETTERS: ", prompt):
+            for i, clue in re.findall(r"ITEM i=(\d+) (?:article_id=\S+ )?CLUE: (.*?) LETTERS: ", prompt):
                 results.append({"i": int(i), "answers": self.solutions.get(clue, [])})
             return {"results": results}
         if "Rewrite the clue" in prompt:
             self.calls["rewrite"] += 1
             if self.rewrite_fn:
                 return self.rewrite_fn(prompt)
-            return {"results": [{"i": int(i), "clue": "Rewritten clue"} for i, _ in items]}
+            answers = {int(i): a for i, a in re.findall(r"ITEM i=(\d+) article_id=\S+ CLUE: .*? ANSWER: (\S+) PROBLEM: ", prompt)}
+            results = [{"i": int(i), "clue": "Rewritten clue"} for i, _ in items]
+            for r in results:
+                self.answer_of["Rewritten clue"] = answers.get(r["i"], "")
+            return {"results": results}
         raise AssertionError("unknown prompt")
 
 
@@ -109,16 +126,21 @@ class JudgeAndSolve(unittest.TestCase):
         self.assertIn(0, reasons)
         self.assertIn("ferry crew cheered", reasons[0])
 
-    def test_two_answers_that_fit_fail(self):
+    def test_answer_the_news_free_solver_finds_fails(self):
         def solve(prompt):
             return {"results": [{"i": 0, "answers": ["FERRY", "BARGE"]}]}
         reasons = creator.solve_reasons([item("FERRY", "Boat")], ARTS, lambda p, s: solve(p))
         self.assertIn(0, reasons)
-        self.assertIn("BARGE", reasons[0])
+        self.assertIn("without the news", reasons[0])
+
+    def test_answer_the_solver_does_not_find_passes(self):
+        def solve(prompt):
+            return {"results": [{"i": 0, "answers": ["BARGE", "LINER", "SHIP"]}]}
+        self.assertEqual(creator.solve_reasons([item("FERRY", "Boat")], ARTS, lambda p, s: solve(p)), {})
 
     def test_wrong_lengths_are_dropped_before_the_check(self):
         def solve(prompt):
-            return {"results": [{"i": 0, "answers": ["FERRY", "FERRIES", "SHIP"]}]}
+            return {"results": [{"i": 0, "answers": ["FERRIES", "FERRYX", "SHIP"]}]}
         self.assertEqual(creator.solve_reasons([item("FERRY", "Boat")], ARTS, lambda p, s: solve(p)), {})
 
 
@@ -129,7 +151,7 @@ class ProcessTopic(unittest.TestCase):
                                         "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
             judge=lambda p: {"results": [{"i": 0, "verdict": "not_true",
                                           "quote": "Made up sentence."}]},
-            solutions={"Boat on the water": ["FERRY"]})
+            solutions={"Boat on the water": ["BARGE"]})
         accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
         self.assertEqual([w["answer"] for w in accepted], ["FERRY"])
         self.assertEqual(dropped, [])
@@ -147,7 +169,7 @@ class ProcessTopic(unittest.TestCase):
 
         fake = FakeGemini(
             words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat", "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
-            judge=judge, solutions={"Rewritten clue": ["FERRY"]})
+            judge=judge, solutions={"Rewritten clue": ["BARGE"]})
         accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
         self.assertEqual(dropped, [])
         self.assertEqual(accepted[0]["clue"], "Rewritten clue")
@@ -170,7 +192,7 @@ class ProcessTopic(unittest.TestCase):
     def test_answer_inside_clue_gets_one_rewrite(self):
         fake = FakeGemini(
             words=lambda p: {"words": [{"answer": "FERRY", "clue": "A ferry", "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
-            solutions={"Rewritten clue": ["FERRY"]})
+            solutions={"Rewritten clue": ["BARGE"]})
         accepted, _ = creator.process_topic("sports", [ART], set(), fake)
         self.assertEqual(accepted[0]["clue"], "Rewritten clue")
         self.assertEqual(fake.calls["rewrite"], 1)
@@ -251,15 +273,28 @@ class Memory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             chances, status = creator.load_chances(os.path.join(tmp, "memory.json"))
         self.assertEqual((chances, status), ({}, "missing"))
-        scores = creator.fan_scores(["sports_headline"] * 8, {})
+        scores = creator.fan_scores([{"topic": "sports", "type": "headline"}] * 8, {})
         self.assertEqual(scores, {"sports_fan": 4.0, "entertainment_fan": 4.0,
                                   "current_affairs_fan": 4.0})
 
     def test_missing_value_uses_half(self):
-        chances = {"sports_fan": {"sports_headline": 0.9}}
-        scores = creator.fan_scores(["sports_headline", "sports_article_only"], chances)
+        chances = {"sports_fan": {"sports": {"headline": 0.9}}}
+        words = [{"topic": "sports", "type": "headline"}, {"topic": "sports", "type": "article_only"}]
+        scores = creator.fan_scores(words, chances)
         self.assertEqual(scores["sports_fan"], 1.4)
         self.assertEqual(scores["entertainment_fan"], 1.0)
+
+    def test_a_box_is_fan_topic_and_type(self):
+        # the same type in another topic is a different box
+        chances = {"sports_fan": {"sports": {"headline": 0.9}, "entertainment": {"headline": 0.1}}}
+        self.assertEqual(creator.chance(chances, "sports_fan", "entertainment", "headline"), 0.1)
+        self.assertEqual(creator.chance(chances, "sports_fan", "current_affairs", "headline"), 0.5)
+
+    def test_other_topic_uses_the_topic_of_its_article(self):
+        self.assertEqual(creator.box_topic("other", "sports"), "sports")
+        self.assertEqual(creator.box_topic("entertainment", "sports"), "entertainment")
+        with self.assertRaises(creator.CreatorError):
+            creator.box_topic("other", "other")
 
     def test_type_is_headline_if_the_answer_is_in_any_headline_of_the_day(self):
         heads = ["Ferry crew cheer at harbour", "Custard sold out"]
@@ -314,7 +349,7 @@ class GeminiRetries(unittest.TestCase):
         self.assertIn("still failing", str(ctx.exception))
         self.assertIn("stage 'judge' for sports", str(ctx.exception))
 
-    def test_slow_waits_grow_to_120_seconds(self):
+    def test_slow_waits_are_10_30_then_60_and_then_stop(self):
         waits = []
 
         def post(prompt, key, model):
@@ -323,12 +358,7 @@ class GeminiRetries(unittest.TestCase):
             with self.assertRaises(CreatorError):
                 creator.gemini_json("p", "k", "m", post=post, sleep=waits.append,
                                     cache_dir=cache, log=QUIET)
-        self.assertTrue(9 <= waits[0] <= 11)        # about 10 s
-        self.assertTrue(18 <= waits[1] <= 22)       # about 20 s
-        self.assertTrue(36 <= waits[2] <= 44)       # about 40 s
-        self.assertTrue(72 <= waits[3] <= 88)       # about 80 s
-        self.assertTrue(108 <= waits[4] <= 132)     # about 120 s
-        self.assertTrue(all(108 <= w <= 132 for w in waits[4:]))
+        self.assertEqual(waits, [10, 30, 60])       # three retries after the first try, then stop
 
     def test_unusable_reply_waits_briefly(self):
         waits = []
@@ -584,7 +614,7 @@ class WholeRunWithFakes(unittest.TestCase):
         clues = {}
         for k, (topic, w) in enumerate((t, w) for t in self.WORDS for w in self.WORDS[t]):
             clues[(topic, w)] = f"Made-up clue number {k}"
-        solutions = {clue: [w] for (topic, w), clue in clues.items()}
+        solutions = {clue: [] for clue in clues.values()}   # the news-free solver finds nothing
 
         def words_for(prompt):
             topic = re.search(r"Topic: (\w+)", prompt).group(1)
@@ -614,8 +644,8 @@ class WholeRunWithFakes(unittest.TestCase):
         # this made-up day has no word in any headline, so every topic is short of headline words:
         # the run goes on, writes the shortage down, and asks for headline words 3 times per topic
         for topic in creator.TOPICS:
-            self.assertEqual(details["shortages"][topic], {"headline": creator.MIN_PER_TYPE})
-            self.assertEqual(details["type_rounds"][topic], creator.MAX_TYPE_ROUNDS)
+            self.assertEqual(details["shortages"][topic], {"headline": creator.MIN_PER_TYPE["headline"]})
+            self.assertEqual(details["rounds_by_topic"][topic], creator.MAX_WORD_ROUNDS)
         self.assertEqual(details["pool_sizes"]["per_topic_type"]["sports"]["headline"], 0)
         # the checker passes everything except the empty plays list
         self.assertEqual(check_puzzle.check(puzzle), ["need one play per persona"])
@@ -732,16 +762,16 @@ class PeopleKindsAndQuotes(unittest.TestCase):
             words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat built in 2015",
                                         "article_id": "a1", "kind": "word",
                                         "fact_quotes": [FACT]}]},
-            solutions={"Rewritten clue": ["FERRY"]})
+            solutions={"Rewritten clue": ["BARGE"]})
         accepted, dropped = creator.process_topic("sports", [ART_YEAR], set(), fake)
         self.assertEqual(dropped, [])
         self.assertEqual(accepted[0]["clue"], "Rewritten clue")
         self.assertEqual(fake.calls["rewrite"], 1)
 
-    def test_prompt_asks_for_16_mixed_kinds_and_no_children(self):
+    def test_prompt_asks_for_24_entries_with_at_least_10_of_each_source(self):
         p = creator.answers_prompt("sports", [ART])
-        self.assertIn("about 8 entries with source headline", p)
-        self.assertIn("about 8 with source article", p)
+        self.assertIn("Give 24 entries per topic: at least 10 with source headline", p)
+        self.assertIn("at least 10 with source article", p)
         self.assertIn("at most half may be public_person", p)
         self.assertIn("Never use children or private people", p)
         self.assertIn("1 or 2 fact_quotes", p)
@@ -750,14 +780,14 @@ class PeopleKindsAndQuotes(unittest.TestCase):
 class ExtraRound(unittest.TestCase):
     def test_extra_round_avoids_used_answers_and_uses_its_own_stage(self):
         p = creator.answers_prompt("sports", [ART], avoid=["FERRY", "CAPTAIN"])
-        self.assertIn("Do not use these answers, they were already tried: FERRY, CAPTAIN", p)
-        self.assertNotIn("already tried", creator.answers_prompt("sports", [ART]))
+        self.assertIn("ALREADY USED OR REJECTED: do not use any of these answers again: FERRY, CAPTAIN", p)
+        self.assertNotIn("ALREADY USED", creator.answers_prompt("sports", [ART]))
         seen = []
 
         def ask(prompt, stage, topic=""):
             seen.append(stage)
             return {"words": []}
-        creator.generate_answers("sports", [ART], ask, avoid=["FERRY"])
+        creator.generate_answers("sports", [ART], ask, avoid=["FERRY"], follow_up=True)
         creator.generate_answers("sports", [ART], ask)
         self.assertEqual(seen, ["answers-more", "answers"])
 
@@ -866,10 +896,9 @@ class ChecksFromTheBrief(unittest.TestCase):
                 creator.run("2026-12-23", fake, news_dir=news_dir, out_dir=os.path.join(tmp, "o"),
                             memory_path=os.path.join(tmp, "none.json"), seeds=range(2))
         answer_prompts = [p for p in fake.prompts if "Write crossword entries" in p]
-        # each topic: its normal rounds, then up to MAX_TYPE_ROUNDS rounds for the short types
-        self.assertEqual(len(answer_prompts),
-                         (creator.MAX_ROUNDS + creator.MAX_TYPE_ROUNDS) * len(creator.TOPICS))
-        self.assertEqual(creator.MAX_ROUNDS, 3)
+        # each topic is short every time, so each topic writes words in all MAX_WORD_ROUNDS rounds
+        self.assertEqual(len(answer_prompts), creator.MAX_WORD_ROUNDS * len(creator.TOPICS))
+        self.assertEqual(creator.MAX_WORD_ROUNDS, 4)
 
 
 class CopyAndExamples(unittest.TestCase):
@@ -919,25 +948,14 @@ class TypeRoundsAndSensitive(unittest.TestCase):
         four = [item(a, "x") for a in ("ALPHA", "BRAVO", "CHARLIE", "DELTA")]
         self.assertEqual(creator.short_types(four, []), ["headline"])
 
-    def test_article_round_prompt_lists_headline_words_and_asks_for_article_text(self):
-        p = creator.answers_prompt("sports", [ART], want="article_only", head_words=["FERRY"])
-        self.assertIn("do NOT appear in any of today's headlines", p)
-        self.assertIn("FERRY", p)
-        self.assertIn("ARTICLE TEXT", p)
-
-    def test_headline_round_prompt_asks_for_headline_words(self):
-        p = creator.answers_prompt("sports", [ART], want="headline")
-        self.assertIn("appear word for word in one of today's HEADLINES", p)
-
-    def test_a_round_drops_a_word_of_the_other_type(self):
+    def test_a_word_of_the_other_type_is_kept_not_thrown_away(self):
+        # FERRY is in the headline (a headline word); a round no longer drops the other type
         fake = FakeGemini(words=lambda p: {"words": [
             {"answer": "FERRY", "clue": "Boat", "article_id": "a1", "source": "article",
              "kind": "word", "fact_quotes": [FACT]}]})
-        heads = ["Ferry crew cheer at harbour"]
-        acc, drp = creator.process_topic("sports", [ART], set(), fake, headlines=heads,
-                                         want="article_only", head_words=["FERRY"])
-        self.assertEqual(acc, [])
-        self.assertIn("needs an answer of type article_only", drp[0]["reason"])
+        acc, drp = creator.process_topic("sports", [ART], set(), fake, headlines=["Ferry crew cheer"])
+        self.assertEqual([w["answer"] for w in acc], ["FERRY"])
+        self.assertFalse([d for d in drp if "type" in d["stage"]])
 
     def test_sensitive_clues_are_rewritten_once_then_rejected_like_war(self):
         self.assertEqual(creator.clue_check("CANCER", "Hamstring injury keeps him out")[0], "clue")
@@ -1028,25 +1046,29 @@ class HeadlineClues(unittest.TestCase):
         self.assertEqual(kind, "answer")
         self.assertIn("not in the headline", reason)
 
-    def test_headline_solve_sees_only_headlines(self):
+    def test_headline_solve_sees_no_news(self):
         w = item("FERRY", "Boat on the water")
         w["source"] = "headline"
         p = creator.solve_prompt([w], ARTS_HEAD, ["Ferry crew cheer at harbour"])
-        self.assertIn("HEADLINES OF THE DAY", p)
+        self.assertNotIn("HEADLINES OF THE DAY", p)
+        self.assertNotIn("Ferry crew cheer", p)
         self.assertNotIn("Nothing about boats here", p)
 
-    def test_article_solve_still_sees_the_article(self):
+    def test_article_solve_sees_no_news(self):
         p = creator.solve_prompt([item("FERRY", "Boat")], ARTS_HEAD)
-        self.assertIn("Nothing about boats here", p)
+        self.assertNotIn("Nothing about boats here", p)
+        self.assertIn("you have no news", p)
 
     def test_headline_group_is_solved_with_headlines_only(self):
         seen = []
 
         def fake(prompt, stage=""):
             seen.append((stage, prompt))
-            if "decide whether" in prompt:
+            if "Then decide the verdict" in prompt:
                 return {"results": [{"i": 0, "verdict": "ok"}]}
-            return {"results": [{"i": 0, "answers": ["FERRY"]}]}
+            if "Using only the NEWS" in prompt:
+                return {"results": [{"i": 0, "answer": "FERRY"}]}
+            return {"results": [{"i": 0, "answers": ["BARGE"]}]}
         w = item("FERRY", "Boat on the water")
         w["source"] = "headline"
         w["fact_quotes"] = ["Ferry crew cheer at harbour"]
@@ -1055,8 +1077,8 @@ class HeadlineClues(unittest.TestCase):
         stages = [st for st, _ in seen]
         self.assertIn("solve-headline", stages)
         solve_prompt = [p for st, p in seen if st == "solve-headline"][0]
-        self.assertIn("HEADLINES OF THE DAY", solve_prompt)
-        self.assertNotIn("Nothing about boats here", solve_prompt)
+        self.assertNotIn("HEADLINES OF THE DAY", solve_prompt)
+        self.assertNotIn("Ferry crew cheer", solve_prompt)
         self.assertFalse(w.get("problem"))
 
     def test_judge_sees_only_the_headline_for_headline_clues(self):

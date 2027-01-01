@@ -42,7 +42,7 @@ class Fixture:
                 clue = f"Made-up clue number {k}"
                 self.clue_of[(topic, w)] = clue
                 self.clues[clue] = w
-                solutions[clue] = [w]
+                solutions[clue] = []   # the news-free solver finds nothing
                 k += 1
 
         def words_for(prompt):
@@ -170,7 +170,7 @@ class RunTests(unittest.TestCase):
     def test_each_round_prefers_the_least_tried_type(self):
         with mock.patch.object(run.creator, "run", wraps=run.creator.run) as spy:
             self.fx.main(["--out", self.out, "--dates", "2026-12-23"])
-        self.assertEqual(spy.call_args.kwargs["prefer_type"], "headline")
+        self.assertEqual(spy.call_args.kwargs["prefer_box"], ("sports", "headline"))
 
     def test_dates_default_to_the_december_26_to_30_rounds(self):
         self.assertEqual(run.DEFAULT_DATES, ["2026-12-26", "2026-12-27", "2026-12-28",
@@ -195,13 +195,18 @@ class CreatorLearningHooks(unittest.TestCase):
             self.assertEqual(creator.load_tips(path), {"sports": ["Name the event"]})
             self.assertEqual(creator.load_tips(os.path.join(tmp, "none.json")), {})
 
-    def test_training_prefers_grids_with_the_least_tried_type_and_final_does_not(self):
+    def test_training_prefers_grids_with_the_least_tried_box_and_final_does_not(self):
         with_type = {"seed": 2, "crossings": 9, "scores": {f: 5.0 for f in creator.FANS},
-                     "words": [{"type": "article_only"}] * 8}
+                     "words": [{"topic": "sports", "type": "article_only"}] * 8}
         without = {"seed": 1, "crossings": 9, "scores": {f: 5.0 for f in creator.FANS},
-                   "words": [{"type": "headline"}] * 8}
-        grids = [without, with_type]
-        self.assertIs(creator.pick_best(grids, prefer_type="article_only"), with_type)
+                   "words": [{"topic": "sports", "type": "headline"}] * 8}
+        other_topic = {"seed": 3, "crossings": 9, "scores": {f: 5.0 for f in creator.FANS},
+                       "words": [{"topic": "entertainment", "type": "article_only"}] * 8}
+        grids = [without, other_topic, with_type]
+        self.assertIs(creator.pick_best(grids, prefer_box=("sports", "article_only")), with_type)
+        # the topic counts too: an article_only word of another topic is not the box
+        self.assertIs(creator.pick_best([without, other_topic],
+                                        prefer_box=("sports", "article_only")), without)
         self.assertIs(creator.pick_best(grids), without)
 
     def test_daily_limit_is_its_own_error_and_a_creator_error(self):

@@ -1,15 +1,15 @@
 {
   "locked_on": "2027-01-01",
   "final": true,
-  "note": "FINAL LOCK, re-locked 2027-01-01: one-word ask, then a five-word backup ask, then the word-list fallback; word list sent when 3+ words have the right length. tests/test_player_lock.py checks these hashes.",
-  "player_py_sha256": "547a8541ad571e7f2d18a9439dc5ec69f597376f6a52f819cf9a340e302a6245",
+  "note": "FINAL LOCK, re-locked 2027-01-01 for one change only: a 60-token reply limit, a 60-second timeout, one retry on a timeout, then '' so one stuck question never stops a run. tests/test_player_lock.py checks these hashes.",
+  "player_py_sha256": "2b486d042c50d14804fde4cf1f27c9f34538d4eb7e5da3e4f0aac5892959bb1a",
   "prompt_with_list_sha256": "8a764111c911524a2ebfec155edf99872970fac4bbc91966ce31b46047d69860",
   "prompt_without_list_sha256": "089143260da5c0c9fa836018941ea6c8884019702e72cf11bfe702b464056179",
   "settings": {
     "model": "qwen2.5:7b",
     "seed": 42,
     "temperature": 0,
-    "timeout_seconds": 300,
+    "timeout_seconds": 60,
     "piece_sentences": 3,
     "top_pieces": 3,
     "headline_hits": 8,
@@ -136,7 +136,9 @@
         "current_affairs",
         "article_only"
       ]
-    ]
+    ],
+    "max_reply_tokens": 60,
+    "timeout_tries": 2
   },
-  "settings_sha256": "0cc999b6ea3a0f58f66cd1dc2b0cc7f105d4ac0ce515c29a5817e4b385a5b103"
+  "settings_sha256": "dc9e14cc3eafa78e91f94d9d1fad2d740eb7d803952a6ab177bd2b1439bf6341"
 }

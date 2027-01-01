@@ -47,7 +47,8 @@ def save_new_memory(out, article_chance=None):
     memory = learn.new_memory()
     if article_chance is not None:
         for fan in creator.FANS:
-            memory["chances"][fan]["article_only"] = article_chance
+            for topic in creator.TOPICS:
+                memory["chances"][fan][topic]["article_only"] = article_chance
     learn.save_memory(out, memory, round_no=0)
     return memory
 
@@ -309,16 +310,76 @@ class LearningRules(unittest.TestCase):
             memory = save_new_memory(tmp)
             learn.learn_round(tmp, 1, DATE, FakeLearnGemini())
             mem = learn.read_memory(os.path.join(tmp, "memory.json"))
-            self.assertEqual(mem["counts"]["sports_fan"]["article_only"], {"right": 2, "tried": 3})
-            # the other types and fans: only one word each was tried by sports_fan
-            self.assertEqual(mem["counts"]["sports_fan"]["headline"], memory["counts"]["sports_fan"]["headline"])
+            # 1A is a sports article_only word: only that box moves
+            self.assertEqual(mem["counts"]["sports_fan"]["sports"]["article_only"], {"right": 1, "tried": 1})
+            self.assertEqual(mem["counts"]["sports_fan"]["sports"]["headline"],
+                             memory["counts"]["sports_fan"]["sports"]["headline"])
+            self.assertEqual(mem["counts"]["sports_fan"]["entertainment"],
+                             memory["counts"]["sports_fan"]["entertainment"])
             self.assertEqual(mem["counts"]["entertainment_fan"], memory["counts"]["entertainment_fan"])
 
-    def test_chance_is_right_over_tried_starting_at_one_of_two(self):
-        counts = {f: {t: {"right": 1, "tried": 2} for t in learn.TYPES} for f in creator.FANS}
-        self.assertEqual(learn.chances_of(counts)["sports_fan"]["headline"], 0.5)
-        counts["sports_fan"]["headline"] = {"right": 2, "tried": 3}
-        self.assertAlmostEqual(learn.chances_of(counts)["sports_fan"]["headline"], 0.6667, places=4)
+    def test_chance_uses_two_pretend_tries_at_the_fans_average_for_that_kind(self):
+        counts = learn.new_memory()["counts"]
+        self.assertEqual(learn.chances_of(counts)["sports_fan"]["sports"]["headline"], 0.5)
+        # sports_fan: headline right 2 of 3 in sports. Headline average for this fan is
+        # (2 + 1) / (3 + 2) = 0.6, so the box is (2 + 2 * 0.6) / (3 + 2) = 0.64
+        counts["sports_fan"]["sports"]["headline"] = {"right": 2, "tried": 3}
+        self.assertAlmostEqual(learn.chances_of(counts)["sports_fan"]["sports"]["headline"],
+                               0.64, places=4)
+        # the other topic's box of the same kind uses the same average: (0 + 1.2) / 2 = 0.6
+        self.assertAlmostEqual(learn.chances_of(counts)["sports_fan"]["entertainment"]["headline"],
+                               0.6, places=4)
+        # another fan's average is not used
+        self.assertAlmostEqual(learn.chances_of(counts)["entertainment_fan"]["sports"]["headline"],
+                               0.5, places=4)
+
+    def test_average_is_per_kind_so_article_plays_do_not_move_headline_boxes(self):
+        counts = learn.new_memory()["counts"]
+        counts["sports_fan"]["sports"]["article_only"] = {"right": 0, "tried": 4}
+        chances = learn.chances_of(counts)
+        # article average (0 + 1) / (4 + 2) = 1/6; box (0 + 2/6) / (4 + 2)
+        self.assertAlmostEqual(chances["sports_fan"]["sports"]["article_only"], 0.0556, places=4)
+        self.assertAlmostEqual(chances["sports_fan"]["sports"]["headline"], 0.5, places=4)
+
+    def test_there_are_18_empty_boxes_and_every_chance_starts_at_a_half(self):
+        memory = learn.new_memory()
+        boxes = [(f, t, ty) for f in creator.FANS for t in creator.TOPICS for ty in learn.TYPES]
+        self.assertEqual(len(boxes), 18)
+        for f, t, ty in boxes:
+            self.assertEqual(memory["counts"][f][t][ty], {"right": 0, "tried": 0})
+            self.assertEqual(memory["chances"][f][t][ty], 0.5)
+
+    def test_a_word_counts_in_its_own_topic_box_only(self):
+        puzzle = {"words": [word("1A", "CATS", "c", "entertainment", "headline")]}
+        details = {"word_types": {"1A": "headline"}}
+        plays = [play("entertainment_fan", [{"word": "1A", "guess": "CATS"}])]
+        memory = learn.new_memory()
+        learn.count_outcomes(memory["counts"], learn.outcomes(puzzle, details, plays))
+        self.assertEqual(memory["counts"]["entertainment_fan"]["entertainment"]["headline"],
+                         {"right": 1, "tried": 1})
+        self.assertEqual(memory["counts"]["entertainment_fan"]["sports"]["headline"],
+                         {"right": 0, "tried": 0})
+
+    def test_other_topic_word_counts_under_its_article_topic(self):
+        puzzle = {"words": [word("1A", "CATS", "c", "other", "headline")]}
+        details = {"word_types": {"1A": "headline"},
+                   "pool": [{"answer": "CATS", "article_id": "a7"}]}
+        plays = [play("sports_fan", [{"word": "1A", "guess": "CATS"}])]
+        outs = learn.outcomes(puzzle, details, plays, news_topics={"a7": "sports"})
+        self.assertEqual(outs[0]["topic"], "sports")
+
+    def test_log_lists_all_18_boxes_each_round(self):
+        entry = {"round": 1, "news_date": DATE, "predicted_scores": {f: 4.0 for f in creator.FANS},
+                 "real_scores": {f: 4 for f in creator.FANS}, "misses": [], "clue_notes": [],
+                 "chances_before": learn.new_memory()["chances"],
+                 "chances_after": learn.new_memory()["chances"], "tips_added": [],
+                 "tips_rejected": [], "tips_removed": [], "gemini_calls_learn": 0,
+                 "gemini_requests_creator": 0,
+                 "hashes": {"fixed_rules_sha256": "x", "player_sha256": "y"}}
+        md = learn.markdown([entry])
+        box_lines = [l for l in md.splitlines() if l.startswith("- ") and " -> " in l]
+        self.assertEqual(len(box_lines), 18)
+        self.assertIn("- sports_fan sports headline: 0.5 -> 0.5", md)
 
     def test_reasons_for_misses(self):
         self.assertEqual(learn.reason_for_miss({"type": "article_only"}, 0.65), "clue problem")
@@ -409,11 +470,20 @@ class LearningRules(unittest.TestCase):
             self.assertEqual(mem["tips"]["entertainment"][0]["round"], 1)
             self.assertEqual(mem["rounds_done"], 1)
 
-    def test_least_tried_type(self):
+    def test_least_tried_box_uses_topic_and_type(self):
         memory = learn.new_memory()
+        self.assertEqual(learn.least_tried_box(memory), ("sports", "headline"))
         for f in creator.FANS:
-            memory["counts"][f]["headline"]["tried"] = 9
-        self.assertEqual(learn.least_tried_type(memory), "article_only")
+            for topic in creator.TOPICS:
+                memory["counts"][f][topic]["headline"]["tried"] = 9
+        self.assertEqual(learn.least_tried_box(memory), ("sports", "article_only"))
+        # one box is the least tried once every other box has been tried
+        for f in creator.FANS:
+            for topic in creator.TOPICS:
+                for t in learn.TYPES:
+                    memory["counts"][f][topic][t]["tried"] = 9
+        memory["counts"]["sports_fan"]["current_affairs"]["article_only"]["tried"] = 1
+        self.assertEqual(learn.least_tried_box(memory), ("current_affairs", "article_only"))
 
 
 if __name__ == "__main__":

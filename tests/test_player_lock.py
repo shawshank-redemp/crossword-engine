@@ -38,7 +38,9 @@ class PlayerLock(unittest.TestCase):
                     "headline_hits": player.HEADLINE_HITS,
                     "min_list": player.MIN_LIST, "personas": player.PERSONAS,
                     "common_words": sorted(player.COMMON_WORDS),
-                    "word_kinds_cells": player.WORD_CELLS}
+                    "word_kinds_cells": player.WORD_CELLS,
+                    "max_reply_tokens": player.MAX_REPLY_TOKENS,
+                    "timeout_tries": player.TIMEOUT_TRIES}
         self.assertEqual(json.loads(json.dumps(settings)), self.lock["settings"])
         self.assertEqual(sha(json.dumps(settings, sort_keys=True).encode()),
                          self.lock["settings_sha256"])

@@ -27,7 +27,9 @@ PUZZLE_DIR = os.path.join(ROOT, "puzzles")
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODEL = "qwen2.5:7b"
 SEED = 42                      # fixed seed, temperature 0
-TIMEOUT_SECONDS = 300
+TIMEOUT_SECONDS = 60           # one call; a normal answer takes a few seconds
+MAX_REPLY_TOKENS = 60          # a reply is one word or five short words: this stops endless replies
+TIMEOUT_TRIES = 2              # a call that times out is tried this many times, then gives ''
 PIECE_SENTENCES = 3            # articles have no paragraph breaks: 3 sentences per piece
 TOP_PIECES = 3                 # texts the model sees per clue
 TOPIC_NAMES = ("sports", "entertainment", "current_affairs")
@@ -133,17 +135,27 @@ def texts_for_clue(clue, units, articles):
 # ---------- the model ----------
 
 def ollama_ask(prompt):
-    """One call to the local model. Temperature 0 and a fixed seed, so it is repeatable."""
+    """One call to the local model. Temperature 0, a fixed seed, and at most MAX_REPLY_TOKENS.
+    A call that times out is tried again (TIMEOUT_TRIES in all); if every try times out the reply
+    is '' so the run goes on with the next question. A model that is not running stops the run."""
     body = json.dumps({"model": MODEL, "prompt": prompt, "stream": False,
-                       "options": {"temperature": 0, "seed": SEED}}).encode("utf-8")
+                       "options": {"temperature": 0, "seed": SEED,
+                                   "num_predict": MAX_REPLY_TOKENS}}).encode("utf-8")
     req = urllib.request.Request(OLLAMA_URL, data=body,
                                  headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
-            return json.load(resp).get("response", "")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-        raise PlayerError(f"Ollama at {OLLAMA_URL} did not answer ({type(e).__name__}). "
-                          "Is it running with qwen2.5:7b?")
+    for _ in range(TIMEOUT_TRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                return json.load(resp).get("response", "")
+        except (TimeoutError, urllib.error.URLError) as e:
+            if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+                continue
+            raise PlayerError(f"Ollama at {OLLAMA_URL} did not answer ({type(e).__name__}). "
+                              "Is it running with qwen2.5:7b?")
+        except (OSError, ValueError) as e:
+            raise PlayerError(f"Ollama at {OLLAMA_URL} did not answer ({type(e).__name__}). "
+                              "Is it running with qwen2.5:7b?")
+    return ""
 
 
 ANSWERS_BACKUP = 5             # the backup ask asks for this many words, best first

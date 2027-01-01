@@ -20,7 +20,8 @@ class IgnoreRules(unittest.TestCase):
         self.assertFalse(any(line.rstrip("/") == "training" for line in ignore_lines()))
 
     def test_practice_and_news_stay_ignored(self):
-        for name in ("practice/", "news/", "cache/", ".env"):
+        for name in ("practice/", "practice2/", "practice3/", "practice4/", "practice5/", "practice6/",
+                     "practice7/", "practice3_rebuilt/", "comparison/", "news/", "cache/", ".env"):
             self.assertIn(name, ignore_lines())
 
 

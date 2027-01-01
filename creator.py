@@ -13,10 +13,10 @@ import datetime as dt
 import hashlib
 import json
 import os
-import random
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -32,8 +32,8 @@ MEMORY_PATH = os.path.join(ROOT, "memory.json")
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 CACHE_VERSION = "facts-v3"               # bump when prompts or rules change
-MAX_RETRIES = 8                          # retries after the first try
-LONG_WAITS = [10, 20, 40, 80, 120]       # seconds for 503, 429, timeouts (last one repeats)
+LONG_WAITS = [10, 30, 60]                # seconds before retry 1, 2, 3 after a 503, a timeout or a per-minute 429
+MAX_RETRIES = len(LONG_WAITS)            # retries after the first try (same cap for every kind of failure)
 SHORT_WAIT = 2                           # seconds for a reply that was not usable JSON
 TIMEOUT_SECONDS = 180                    # per Gemini call
 NO_RETRY_CODES = {400, 401, 403, 404}    # these will not fix themselves: stop at once
@@ -46,16 +46,20 @@ REQUESTS = collections.Counter()         # HTTP requests sent per stage (retries
 CACHED = collections.Counter()           # replies taken from cache/ per stage
 TOKENS = collections.Counter()           # tokens Gemini reported for this run
 _LAST_CALL = [None]                      # time the last Gemini request started
+BUDGET = {"active": False}          # the request limit applies while a puzzle is built
+FAILURES = []                           # every failed request: stage, topic, attempt, reason
 
 TOPICS = ["sports", "entertainment", "current_affairs"]
 FANS = ["sports_fan", "entertainment_fan", "current_affairs_fan"]
-ANSWERS_PER_TOPIC = 16     # ask Gemini for about this many entries per topic
-MIN_PER_TOPIC = 10         # a topic with fewer good words gets another answers round
+ANSWERS_PER_TOPIC = 24     # ask Gemini for this many entries per topic
+ASK_PER_TYPE = 10          # ... and at least this many with source headline, and this many with source article
 SOURCES = ("headline", "article")   # where a clue's facts come from (this is the word's type)
 COPY_WORDS = 5             # a headline clue may not repeat this many headline words in a row
-MIN_PER_TYPE = 4            # each topic's final pool needs this many headline and article_only words
-MAX_TYPE_ROUNDS = 3         # up to 3 extra rounds, each asking only for the short type
-MAX_ROUNDS = 3             # up to 3 answer rounds per topic (the first, then up to two more)
+MIN_PER_TYPE = {"headline": 5, "article_only": 4}   # each topic's pool needs at least this many of each type
+MAX_WORD_ROUNDS = 4        # word-writing rounds per topic: round 1 for all, then only short topics
+CHECK_BATCH = 10           # clues per judge, solve or rewrite request (never more, never empty)
+REQUEST_LIMIT = 70         # successful Gemini replies per puzzle (a reply that was used)
+FAILURE_LIMIT = 40         # failed Gemini attempts per puzzle (503, timeout, bad reply, 429): counted apart
 GRID_ATTEMPTS = 15         # build_grid restarts per seed (saves time)
 OPENING_PARAGRAPHS = 3     # an answer in the opening counts as important
 SENTENCES_PER_PARAGRAPH = 3  # news.py keeps no paragraph breaks, so this approximates one
@@ -75,6 +79,10 @@ class CreatorError(Exception):
 
 class DailyLimitError(CreatorError):
     """Gemini's daily free limit is used up. Stop at once; --resume continues later."""
+
+
+class RequestLimitReached(CreatorError):
+    """The puzzle's Gemini request limit is used up. Build with the words already checked."""
 
 
 class _Retriable(Exception):
@@ -192,17 +200,19 @@ def _parse(text):
         data = json.loads(cleaned)
     except ValueError:
         raise _Retriable("reply was not JSON", slow=False)
+    if isinstance(data, list):                 # some replies are a bare list of results
+        data = {"results": data}
     if not isinstance(data, dict):
         raise _Retriable("reply was not a JSON object", slow=False)
     return data
 
 
 def _wait_for(attempt, slow):
-    """Seconds to wait before retry number attempt+1. Slow waits grow, with +/-10% jitter."""
+    """Seconds to wait before retry number attempt+1: 10, 30 then 60 after a 503, a timeout or a
+    per-minute 429; 2 seconds after a reply that was not usable JSON."""
     if not slow:
         return SHORT_WAIT
-    base = LONG_WAITS[min(attempt, len(LONG_WAITS) - 1)]
-    return base * random.uniform(0.9, 1.1)
+    return LONG_WAITS[attempt]
 
 
 def gemini_json(prompt, key, model, stage="call", topic="", post=_post, sleep=time.sleep,
@@ -223,6 +233,12 @@ def gemini_json(prompt, key, model, stage="call", topic="", post=_post, sleep=ti
     started = time.monotonic()
     last = "unknown"
     for attempt in range(MAX_RETRIES + 1):
+        if BUDGET["active"] and sum(CALLS.values()) >= REQUEST_LIMIT:
+            raise RequestLimitReached(f"the limit of {REQUEST_LIMIT} successful Gemini replies for this "
+                                      f"puzzle was reached ({where})")
+        if BUDGET["active"] and len(FAILURES) >= FAILURE_LIMIT:
+            raise RequestLimitReached(f"the limit of {FAILURE_LIMIT} failed Gemini attempts for this "
+                                      f"puzzle was reached ({where})")
         _pace(sleep)
         REQUESTS[stage] += 1
         try:
@@ -235,6 +251,7 @@ def gemini_json(prompt, key, model, stage="call", topic="", post=_post, sleep=ti
                                "Stopping; nothing saved.")
         except _Retriable as e:
             last = str(e)
+            FAILURES.append({"stage": stage, "topic": topic, "attempt": attempt + 1, "reason": last})
             if attempt == MAX_RETRIES:
                 break
             wait = _wait_for(attempt, e.slow)
@@ -264,7 +281,9 @@ ANSWER_RULES = (
     f"Write crossword entries from the news articles below. Each entry has: an answer, a clue, "
     "the id of the article it comes from, a kind, and 1 or 2 fact_quotes.\n"
     "Answer rules: one single word, 4 to 9 letters, A to Z only, and it must appear word for "
-    "word in its article. The answer must be important to its story and fit the topic. Never a "
+    "word in its article. The answer must be exactly what the clue asks for: if the clue asks for a "
+    "job, the answer is a job (not a concert, a show or a company); if it asks for a team, a team; "
+    "if it asks for a place, a place. Check this before anything else. The answer must be important to its story and fit the topic. Never a "
     "word that only appears in passing.\n"
     "Source: 'headline' if the clue uses only facts that are in the article's HEADLINE (then the "
     "fact_quotes is that headline, word for word, and the answer is in the headline; the clue must "
@@ -278,9 +297,20 @@ ANSWER_RULES = (
     "events or ordinary words that are important to the story.\n"
     "Prefer answers that many people would recognise: well-known names, clubs, places and everyday "
     "words. Avoid obscure names, such as a minor official, when a better answer is in the story.\n"
-    "Clue rules: state ONE specific fact from the article (who, what, where, a result or a "
-    "number), so that someone who read the story has a clear advantage. Pure dictionary "
-    "definitions are not allowed. The clue must be short, true, and must not contain the answer.\n"
+    "Headlines: prefer articles whose headline reports one clear event and names a person, team, "
+    "place, company or title. Avoid reviews, opinion pieces, quizzes, lists and feature stories. When "
+    "such an article names a person, team, place, company or title, prefer that name as the answer "
+    "over a common word. If there are not enough clear headlines, use the others.\n"
+    "Clue rules: straight clues only, like a plain newspaper clue: no cryptic style, no wordplay, "
+    "no anagrams, no hidden words. Use everyday words that a 15-year-old understands. The clue has "
+    "15 words at most. Names from the news are welcome.\n"
+    "Each clue states ONE specific fact from the article (who, what, where, a result or a number), "
+    "and that fact must be what leads to the answer. Never give a general description that anyone "
+    "could guess without the news, such as 'Scottish city' or 'Merseyside team'. Pure dictionary "
+    "definitions are not allowed. The clue must be true and must not contain the answer.\n"
+    "Style example (no answer or news fact here, only the style): Bad: 'Atomic repository "
+    "remediation expenditure increases substantially' (jargon, too long). Good: 'Nuclear site job "
+    "whose cost has jumped this year' (plain, short, one fact).\n"
     "Puzzles should be fun: never write clues about deaths, violence, or ethnic or religious groups.\n"
     "Never write clues about illness, injury details, or someone's private life. A sports clue may "
     "say that a player misses a match.\n"
@@ -302,33 +332,62 @@ ANSWER_RULES = (
     "fact_quotes: copy 1 or 2 exact sentences from the article that support the clue. Every number "
     "or year in the clue must appear in one of the fact_quotes. Every name in the clue must appear "
     "in the article. The other words of the clue do not need to match the quotes.\n"
-    f"Give about {ANSWERS_PER_TOPIC // 2} entries with source headline and about "
-    f"{ANSWERS_PER_TOPIC // 2} with source article, per topic.\n"
+    f"Give {ANSWERS_PER_TOPIC} entries per topic: at least {ASK_PER_TYPE} with source headline and "
+    f"at least {ASK_PER_TYPE} with source article.\n"
     'Reply with JSON only: {"words": [{"answer": "...", "clue": "...", "article_id": "...", '
     '"source": "headline" or "article", "kind": "...", "fact_quotes": ["..."]}]}'
 )
 JUDGE_RULES = (
-    "For each ITEM, decide whether the clue is true and clear for the article, uses a specific "
-    "fact from the article, and the answer is important to the story and fits its topic. Reply "
-    'with verdict "ok" if all of that is true. Otherwise use one verdict: "not_true" (the clue '
-    "is false; quote the exact sentence from the article that shows it), \"dictionary\" (the "
-    "clue is only a dictionary definition with no fact from the article), \"unimportant\" "
-    "(the answer is a passing word, not important to its story, or does not fit the topic), "
-    "\"unsuitable\" (the clue is about war, attacks, deaths, crime, illness, injury details or "
-    "someone's private life), or \"awkward\" (the clue is "
-    "clumsy, vague, or hard to understand as a crossword clue).\n"
-    'Reply with JSON only: {"results": [{"i": 0, "verdict": "ok" or "not_true" or "dictionary" '
-    'or "unimportant" or "unsuitable" or "awkward", "quote": "..."}]}'
+    "For each ITEM, write these before the verdict, in this order, using the ARTICLE:\n"
+    "(a) asks_for: the kind of thing the clue asks for, in a few words.\n"
+    "(b) answer_is_kind: \"yes\" if the ANSWER is exactly that kind of thing, otherwise \"no\" "
+    "(a job is not a concert, a team is not a place).\n"
+    "(c) alternatives: other words that would fit this clue as well as the answer does, using the "
+    "article. Write none if the answer is the only word that fits. If there are two or more, the clue "
+    "is vague.\n"
+    "(d) pointer: the distinctive detail in the clue that leads to this answer. A detail counts if it "
+    "names something a reader can match to this answer alone: a named opponent, scorer, person, "
+    "organisation, result, or a place together with a specific event. A generic description does not "
+    "count (for example 'a factory', 'an English village', 'a plan', 'an action', 'a word that means "
+    "dismissive'). Write none if the clue has no such detail, or if it is only a sentence from the news "
+    "that does not lead to the answer.\n"
+    "Then decide the verdict: whether the clue is true and clear for the article, uses a specific fact "
+    "from the article, and the answer is important to the story and fits its topic. Reply with verdict "
+    '"ok" only if all of that is true, and answer_is_kind is "yes", and pointer is not "none". Otherwise '
+    "use one verdict: \"not_true\" (the clue is false; quote the exact sentence from the article that "
+    "shows it), \"dictionary\" (the clue is only a dictionary definition with no fact from the article), "
+    "\"unimportant\" (the answer is a passing word, not important to its story, or does not fit the "
+    "topic), \"wrong_answer\" (the answer is not exactly what the clue asks for), \"no_pointer\" (the "
+    "pointer is none: the clue is only a news sentence that does not lead to the answer), \"unsuitable\" "
+    "(the clue is about war, attacks, deaths, crime, illness, injury details or someone's private life), "
+    "\"wordplay\" (the clue is cryptic, or uses wordplay, an anagram or a hidden word), \"vague\" (the "
+    "alternatives are two or more: a reader who has read the article could not tell which answer the "
+    "clue means), or \"awkward\" (a 15-year-old would not understand the clue at first reading, or it is "
+    "clumsy or longer than 15 words). The fact in the clue must be the one from the article that leads "
+    "to the answer; reject a clue that a reader could solve without the news.\n"
+    'Reply with JSON only: {"results": [{"i": 0, "asks_for": "...", "answer_is_kind": "yes" or "no", '
+    '"alternatives": ["..."], "pointer": "...", "verdict": "ok" or "not_true" or "dictionary" or '
+    '"unimportant" or "unsuitable" or "wordplay" or "wrong_answer" or "no_pointer" or "vague" or '
+    '"awkward", "quote": "..."}]}'
 )
 SOLVE_RULES = (
-    "For each ITEM you get a clue and a number of letters. The answer is not given. List "
-    "every answer you can think of that fits the clue and has exactly that many letters.\n"
+    "For each ITEM you get a clue and a number of letters, and nothing else: you have no news. "
+    "The answer is not given. List every answer you can think of that fits the clue and has "
+    "exactly that many letters.\n"
     'Reply with JSON only: {"results": [{"i": 0, "answers": ["..."]}]}'
+)
+OPENBOOK_RULES = (
+    "For each ITEM you get a clue, the number of letters of its answer, and the NEWS: the headlines "
+    "of the day, or the article the clue comes from. Using only the NEWS, find the answer to the clue: "
+    "one word with exactly that many letters, that the NEWS supports. If the NEWS does not give the "
+    "answer, reply with an empty answer.\n"
+    'Reply with JSON only: {"results": [{"i": 0, "answer": "..."}]}'
 )
 REWRITE_RULES = (
     "Rewrite the clue for each ITEM. Keep the same answer and the same SOURCE. The new clue must be "
-    "true, short, state ONE specific fact (not a dictionary definition), and must not contain the "
-    "answer. If SOURCE is headline, use only facts in that headline, and fact_quotes is the "
+    "true, straight (no cryptic style or wordplay), at most 15 words, in everyday words a 15-year-old "
+    "understands, state ONE specific news fact that leads to the answer (not a general description "
+    "anyone could guess, and not a dictionary definition), and must not contain the answer. If SOURCE is headline, use only facts in that headline, and fact_quotes is the "
     "headline itself, and do not copy it word for word. Never write about deaths, violence, "
     "illness, injury details, someone's private life, or ethnic or religious groups. If SOURCE is article, give 1 or 2 exact article sentences it comes from as fact_quotes. Every "
     "number or year in the clue must appear in a fact_quote, and every name in the clue must "
@@ -348,22 +407,18 @@ def article_block(arts):
                        for a in arts)
 
 
-def answers_prompt(topic, arts, avoid=(), want=None, head_words=(), tips=()):
+def answers_prompt(topic, arts, avoid=(), tips=()):
     extra = ""
     if tips:
         extra += ("TIPS FOR WRITING CLUES (learned from past rounds; they never override the rules "
                   "above):\n" + "\n".join(f"- {t}" for t in tips) + "\n")
     if avoid:
-        extra = ("Do not use these answers, they were already tried: " + ", ".join(avoid) +
-                 ". Give more teams, places, titles, events or ordinary words, not people.\n")
-    if want == "article_only":
-        extra += ("THIS ROUND: give only answers that do NOT appear in any of today's headlines. Do not "
-                  "use these words, which are in today's headlines: " + ", ".join(head_words) +
-                  ". Each clue must use a fact from the ARTICLE TEXT: the source is article and the "
-                  "fact_quotes are sentences from the article text.\n")
-    elif want == "headline":
-        extra += ("THIS ROUND: give only answers that appear word for word in one of today's HEADLINES. "
-                  "Each clue uses only facts in that headline: the source is headline.\n")
+        extra += ("ALREADY USED OR REJECTED: do not use any of these answers again: " + ", ".join(avoid) +
+                  ".\nEarlier entries were rejected for these reasons, so avoid them: the answer has over "
+                  "9 letters (answers are 4 to 9 letters); the answer is only part of a longer name (use a "
+                  "complete name, or a word that stands alone); the clue copies 5 words in a row from the "
+                  "article; the answer appears in its own clue. Give more teams, places, titles, events or "
+                  "ordinary words, not people.\n")
     return f"{ANSWER_RULES}\n{extra}Topic: {topic}\n\n{article_block(arts)}"
 
 
@@ -389,15 +444,12 @@ def judge_prompt(items, arts_by_id):
 
 
 def solve_prompt(items, arts_by_id, headlines=None):
-    """headlines=None: the clues use article text, so the solver gets the articles.
-    Otherwise these are headline clues: the solver gets only the day's headlines."""
-    lines = "\n".join(f"ITEM i={i} article_id={c['article_id']} CLUE: {c['clue']} LETTERS: {len(c['answer'])}"
+    """The solver gets the clues and the letter counts only, never the news: a clue that a
+    solver can answer without the news does not use the news fact, so it fails. headlines is
+    ignored (kept for the callers)."""
+    lines = "\n".join(f"ITEM i={i} CLUE: {c['clue']} LETTERS: {len(c['answer'])}"
                       for i, c in enumerate(items))
-    if headlines is None:
-        block = _articles_used(items, arts_by_id)
-    else:
-        block = "HEADLINES OF THE DAY:\n" + "\n".join(headlines)
-    return f"{SOLVE_RULES}\n\n{lines}\n\n{block}"
+    return f"{SOLVE_RULES}\n\n{lines}"
 
 
 def _articles_used(items, arts_by_id):
@@ -418,9 +470,13 @@ def letters_only(text):
     return re.sub(r"[^a-z]", "", text.lower())
 
 
+MAX_CLUE_WORDS = 15         # a clue is plain and short: 15 words at most
 SENSITIVE = re.compile(
     r"\b(illness|ill|injur\w*|hamstring|hospital|surgery|chemotherapy|cancer|sick|medical|"
     r"divorc\w*|pregnan\w*|girlfriend|boyfriend|wife|husband)\b", re.IGNORECASE)
+DEATH_VIOLENCE = re.compile(
+    r"\b(died|dies|dead|death|deaths|killed|kills|murder|murdered|fatal|tragic|tragically|"
+    r"passed away|funeral|suicide|stabbing|shooting|rape|abuse)\b", re.IGNORECASE)
 BLANK = re.compile(r"_{2,}")    # a blank such as ____ in a clue
 META_WORDS = re.compile(r"\b(headlines?|articles?|reviews?|reviewed|reviewing|news reports?)\b",
                         re.IGNORECASE)
@@ -430,6 +486,8 @@ def clue_check(answer, clue):
     """Return (kind, reason). kind is 'ok' or 'clue' (the clue can be rewritten)."""
     if not clue.strip():
         return "clue", "the clue is empty"
+    if clue.rstrip().endswith("?"):
+        return "clue", "the clue is a question, not a straight clue"
     if answer.lower() in letters_only(clue):
         return "clue", "the answer appears in its own clue"
     if META_WORDS.search(clue):
@@ -438,6 +496,8 @@ def clue_check(answer, clue):
         return "clue", "the clue is about illness, injury or someone's private life"
     if BLANK.search(clue):
         return "clue", "the clue has a blank in place of the answer"
+    if len(clue.split()) > MAX_CLUE_WORDS:
+        return "clue", f"the clue has more than {MAX_CLUE_WORDS} words"
     return "ok", None
 
 
@@ -451,13 +511,24 @@ def opening_text(body):
     return " ".join(sentences[:OPENING_PARAGRAPHS * SENTENCES_PER_PARAGRAPH])
 
 
+def fold(text):
+    """Accents removed, so Martínez becomes Martinez and Geneviève becomes Genevieve. Used on both
+    sides of the whole-word and name checks."""
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+
+
+MONTHS_AND_DAYS = {"january", "february", "march", "april", "may", "june", "july", "august",
+                   "september", "october", "november", "december", "monday", "tuesday", "wednesday",
+                   "thursday", "friday", "saturday", "sunday"}
+
+
 def important_word(answer, art):
     """True if the answer is in the headline, in the opening paragraphs, or appears at least
     twice in the article. A word that appears once, later on, in passing is not important."""
     pattern = re.compile(rf"\b{answer}\b", re.IGNORECASE)
-    if pattern.search(art["headline"]) or pattern.search(opening_text(art["body_text"])):
+    if pattern.search(fold(art["headline"])) or pattern.search(fold(opening_text(art["body_text"]))):
         return True
-    return len(pattern.findall(art["body_text"])) >= 2
+    return len(pattern.findall(fold(art["body_text"]))) >= 2
 
 
 MAX_QUOTES = 2
@@ -471,12 +542,13 @@ def clue_numbers(clue):
 
 def clue_names(clue):
     """Capitalised words in the clue, except its first word (which is always capitalised).
-    Possessive 's is removed, so 'Timberlake's' gives 'Timberlake'."""
-    words = NAME_WORD.findall(clue)[1:]
+    Possessive 's is removed, so 'Timberlake's' gives 'Timberlake'. Accents are removed first, and
+    month and weekday names are not names."""
+    words = NAME_WORD.findall(fold(clue))[1:]
     names = []
     for w in words:
         name = re.sub(r"['\u2019]s$", "", w)
-        if name[:1].isupper() and name != "I":
+        if name[:1].isupper() and name != "I" and name.lower() not in MONTHS_AND_DAYS:
             names.append(name)
     return names
 
@@ -497,14 +569,22 @@ def copies_text(clue, text):
     return False
 
 
+def death_or_violence(text):
+    """True if the text names a real death or serious violence (whole words, any case)."""
+    return bool(DEATH_VIOLENCE.search(text or ""))
+
+
 def clue_problem(word, art):
     """Reason the clue fails (it can be rewritten once), or None if it passes.
+    A clue or headline about a death or serious violence fails (the word is never used).
 
     Article clues: 1 or 2 fact quotes, each a real line of the article.
     Headline clues: the fact quote is the headline itself, the clue does not copy it, and
     every name and number in the clue is in the headline.
     Both: every number or year in the clue is in a quote; every name is in the source text.
     The other words of the clue do not have to match the quotes."""
+    if death_or_violence(word["clue"]) or death_or_violence(art["headline"]):
+        return "the clue or its headline is about a death or serious violence"
     kind, reason = clue_check(word["answer"], word["clue"])
     if kind == "clue":
         return reason
@@ -530,7 +610,7 @@ def clue_problem(word, art):
         if not re.search(rf"(?<![\d]){re.escape(num)}(?![\d])", quoted):
             return f"number {num} in the clue is not in a fact quote"
     for name in clue_names(word["clue"]):
-        if not re.search(rf"\b{re.escape(name)}\b", source_text, re.IGNORECASE):
+        if not re.search(rf"\b{re.escape(fold(name))}\b", fold(source_text), re.IGNORECASE):
             where = "headline" if word.get("source") == "headline" else "article"
             return f'name "{name}" in the clue is not in the {where}'
     return None
@@ -539,14 +619,19 @@ def clue_problem(word, art):
 SENTENCE_END = {".", "!", "?"}
 
 
+def _is_name_word(tok):
+    """A capitalised word that is not a month or weekday name."""
+    return tok[:1].isupper() and tok.lower() not in MONTHS_AND_DAYS
+
+
 def _in_longer_name(tokens, i):
     """True if the word at tokens[i] sits next to another capitalised word, as in 'Apple Daily'.
-    A capitalised word that starts a sentence does not count."""
+    A capitalised word that starts a sentence does not count, and neither does a month or weekday."""
     before = tokens[i - 1] if i > 0 else None
     after = tokens[i + 1] if i + 1 < len(tokens) else None
-    if after and after[:1].isupper() and after not in SENTENCE_END:
+    if after and _is_name_word(after) and after not in SENTENCE_END:
         return True
-    if before and before[:1].isupper() and before not in SENTENCE_END:
+    if before and _is_name_word(before) and before not in SENTENCE_END:
         start = tokens[i - 2] if i > 1 else None
         return start is not None and start not in SENTENCE_END
     return False
@@ -554,8 +639,8 @@ def _in_longer_name(tokens, i):
 
 def part_of_longer_name(answer, text):
     """True only if the answer appears in the text and EVERY whole-word occurrence is part of a
-    longer name. If it appears on its own at least once, this is False."""
-    tokens = re.findall(r"[A-Za-z][A-Za-z'\u2019-]*|[.!?]", text)
+    longer name. If it appears on its own at least once, this is False. Accents are removed."""
+    tokens = re.findall(r"[A-Za-z][A-Za-z'\u2019-]*|[.!?]", fold(text))
     found = in_name = 0
     for i, tok in enumerate(tokens):
         if tok.upper() == answer:
@@ -573,13 +658,15 @@ def code_check(word, arts_by_id, taken):
     art = arts_by_id.get(word["article_id"])
     if art is None:
         return "answer", "article id is not in this topic"
-    if not re.search(rf"\b{answer}\b", article_text(art), re.IGNORECASE):
+    if not re.search(rf"\b{answer}\b", fold(article_text(art)), re.IGNORECASE):
         return "answer", "answer is not a whole word in its article"
     if word.get("kind") in BANNED_KINDS:
         return "answer", f"a {word['kind'].replace('_', ' ')} is never used as an answer"
     if word.get("kind") not in KINDS:
         return "answer", "answer kind is missing or not one of the allowed kinds"
-    if word.get("source") == "headline" and not re.search(rf"\b{answer}\b", art["headline"], re.IGNORECASE):
+    if death_or_violence(word["clue"]) or death_or_violence(art["headline"]):
+        return "answer", "the clue or its headline is about a death or serious violence"
+    if word.get("source") == "headline" and not re.search(rf"\b{answer}\b", fold(art["headline"]), re.IGNORECASE):
         return "answer", "headline clue but the answer is not in the headline"
     if word["kind"] != PUBLIC_PERSON and part_of_longer_name(answer, art["headline"] + ". " + art["body_text"]):
         return "answer", "answer is only part of a longer name in its article"
@@ -622,7 +709,13 @@ def judge_reasons(items, arts_by_id, ask):
             reasons[i] = "judge gave no answer for this clue"
             continue
         verdict = str(r.get("verdict", "")).lower()
+        if str(r.get("answer_is_kind", "yes")).strip().lower() == "no":
+            reasons[i] = "judge says the answer is not exactly the kind of thing the clue asks for"
+            continue
         if verdict == "ok":
+            continue
+        if verdict == "no_pointer":
+            reasons[i] = "judge says the clue is just a news sentence and does not point to the answer"
             continue
         if verdict == "dictionary":
             reasons[i] = "judge says the clue is only a dictionary definition, with no fact from the article"
@@ -634,6 +727,16 @@ def judge_reasons(items, arts_by_id, ask):
             reasons[i] = ("judge says the clue is about war, attacks, deaths, crime, illness, "
                           "injury or someone's private life")
             continue
+        if verdict == "wrong_answer":
+            reasons[i] = "judge says the answer is not exactly what the clue asks for"
+            continue
+        if verdict == "wordplay":
+            reasons[i] = "judge says the clue is cryptic or uses wordplay"
+            continue
+        if verdict == "vague":
+            reasons[i] = ("judge says the clue is too vague: it does not point to one story in the "
+                          "article, or several answers fit it")
+            continue
         if verdict == "awkward":
             reasons[i] = "judge says the clue is awkward, vague or hard to understand"
             continue
@@ -644,8 +747,8 @@ def judge_reasons(items, arts_by_id, ask):
 
 
 def solve_reasons(items, arts_by_id, ask, headlines=None):
-    """Return {index: reason} for clues where the answer is not the only one that fits.
-    headlines=None for article clues; a list of the day's headlines for headline clues."""
+    """Return {index: reason} for clues the news-free solver can answer: if the answer is in
+    the solver's list, the clue does not need the news."""
     stage = "solve" if headlines is None else "solve-headline"
     results = _by_index(ask(solve_prompt(items, arts_by_id, headlines), stage))
     reasons = {}
@@ -660,9 +763,36 @@ def solve_reasons(items, arts_by_id, ask, headlines=None):
             word = str(a).strip().upper()
             if re.fullmatch(r"[A-Z]+", word) and len(word) == n:
                 fits.add(word)
-        if fits != {c["answer"]}:
-            found = ", ".join(sorted(fits)) or "nothing"
-            reasons[i] = f"solver found {found} instead of only {c['answer']}"
+        if c["answer"] in fits:
+            reasons[i] = "the clue can be answered without the news (the solver found the answer)"
+    return reasons
+
+
+def openbook_prompt(items, arts_by_id, headlines=None):
+    """The open-book solver: the clue, the letter count and the NEWS (the headlines of the day
+    for a headline clue; the clue's own article for an article clue). Never the answer."""
+    lines = "\n".join(f"ITEM i={i} CLUE: {c['clue']} LETTERS: {len(c['answer'])} "
+                      f"SOURCE: {c.get('source', 'article')}"
+                      for i, c in enumerate(items))
+    if headlines is not None:
+        news = "HEADLINES OF THE DAY:\n" + "\n".join(f"- {h}" for h in headlines)
+    else:
+        news = article_block([arts_by_id[i] for i in sorted({c["article_id"] for c in items})])
+    return f"{OPENBOOK_RULES}\n\n{lines}\n\nNEWS:\n{news}"
+
+
+def openbook_reasons(items, arts_by_id, ask, headlines=None):
+    """Return {index: reason} for clues the open-book solver cannot answer from the news. The
+    answer must be exactly the word the clue asks for (letters only, the same spelling)."""
+    stage = "openbook" if headlines is None else "openbook-headline"
+    results = _by_index(ask(openbook_prompt(items, arts_by_id, headlines), stage))
+    reasons = {}
+    for i, c in enumerate(items):
+        r = results.get(i)
+        got = str((r or {}).get("answer", "")).strip().upper()
+        c["openbook_reply"] = got                  # logged for every clue, pass or fail
+        if got != c["answer"]:
+            reasons[i] = "the clue does not lead to the answer from the news (open-book solve)"
     return reasons
 
 
@@ -675,12 +805,10 @@ def topic_articles(articles, topic):
     return primary if len(primary) >= MIN_PRIMARY_ARTICLES else arts
 
 
-def generate_answers(topic, arts, ask, avoid=(), want=None, head_words=(), tips=()):
-    if want:
-        stage = f"answers-{want}"
-    else:
-        stage = "answers-more" if avoid else "answers"
-    data = ask(answers_prompt(topic, arts, avoid, want, head_words, tips), stage)
+def generate_answers(topic, arts, ask, avoid=(), tips=(), follow_up=False):
+    """One word-writing request for a topic. follow_up: a later round (stage answers-more)."""
+    stage = "answers-more" if follow_up else "answers"
+    data = ask(answers_prompt(topic, arts, avoid, tips), stage)
     raw = data.get("words")
     if not isinstance(raw, list):
         raise CreatorError(f"Gemini's reply for {topic} had no word list")
@@ -713,45 +841,69 @@ def quotes_from(w):
     return quotes[:MAX_QUOTES]
 
 
+def chunks(items, size=CHECK_BATCH):
+    """The items in groups of size. No group is empty, so no request is sent with nothing in it."""
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
 def review(items, arts_by_id, ask, headlines=()):
-    """Judge, then solve, the items that have no problem yet. Sets item['problem'] on failures.
+    """Judge, then blind solve, the items that have no problem yet, in batches of CHECK_BATCH.
+    The judge batches may mix topics. The solve is split into headline clues and article clues.
+    Sets item['problem'] on failures, and item['judged'] / item['solved'] once a batch finished.
     Headline clues are solved from the day's headlines only; article clues from the articles."""
     todo = [c for c in items if not c.get("problem")]
-    for i, reason in judge_reasons(todo, arts_by_id, ask).items():
-        todo[i]["problem"] = reason
-        todo[i]["problem_stage"] = "judge"
+    for part in chunks(todo):
+        for i, reason in judge_reasons(part, arts_by_id, ask).items():
+            part[i]["problem"] = reason
+            part[i]["problem_stage"] = "judge"
+        for c in part:
+            c["judged"] = True
     todo = [c for c in todo if not c.get("problem")]
     groups = [([c for c in todo if c.get("source") != "headline"], None),
               ([c for c in todo if c.get("source") == "headline"], list(headlines))]
     for group, heads in groups:
-        if not group:
-            continue
-        for i, reason in solve_reasons(group, arts_by_id, ask, heads).items():
-            group[i]["problem"] = reason
-            group[i]["problem_stage"] = "solve"
+        for part in chunks(group):
+            for i, reason in solve_reasons(part, arts_by_id, ask, heads).items():
+                part[i]["problem"] = reason
+                part[i]["problem_stage"] = "solve"
+            for c in part:
+                c["solved"] = True
+    # open-book: with the news and the letter count (never the answer), the solver must get it
+    passed = [c for c in todo if not c.get("problem")]
+    groups = [([c for c in passed if c.get("source") != "headline"], None),
+              ([c for c in passed if c.get("source") == "headline"], list(headlines))]
+    for group, heads in groups:
+        for part in chunks(group):
+            for i, reason in openbook_reasons(part, arts_by_id, ask, heads).items():
+                part[i]["problem"] = reason
+                part[i]["problem_stage"] = "openbook"
+            for c in part:
+                c["opened"] = True
 
 
 def rewrite_clues(items, arts_by_id, ask):
-    """One rewrite per failed clue. Tells Gemini the problem. Keeps the same answer."""
-    results = _by_index(ask(rewrite_prompt(items, arts_by_id), "rewrite"))
-    for i, c in enumerate(items):
-        c["first_problem"] = c["problem"]
-        c["first_stage"] = c.get("problem_stage")
-        c["problem"] = None
-        c["rewritten"] = True
-        r = results.get(i)
-        if r and str(r.get("clue", "")).strip():
-            c["clue"] = str(r["clue"]).strip()
-        if r:
-            quotes = quotes_from(r)
-            if quotes:
-                c["fact_quotes"] = quotes
+    """One rewrite per failed clue, in batches of CHECK_BATCH. Keeps the same answer."""
+    for part in chunks(items):
+        results = _by_index(ask(rewrite_prompt(part, arts_by_id), "rewrite"))
+        for i, c in enumerate(part):
+            c["first_problem"] = c["problem"]
+            c["first_stage"] = c.get("problem_stage")
+            c["problem"] = None
+            c["rewritten"] = True
+            r = results.get(i)
+            if r and str(r.get("clue", "")).strip():
+                c["clue"] = str(r["clue"]).strip()
+            if r:
+                quotes = quotes_from(r)
+                if quotes:
+                    c["fact_quotes"] = quotes
 
 
 def drop_record(c, reason, stage):
     """A rejected word, with the stage that rejected it and the reason."""
     record = {"topic": c["topic"], "answer": c["answer"], "clue": c["clue"],
-              "article_id": c["article_id"], "stage": stage, "reason": reason}
+              "article_id": c["article_id"], "stage": stage, "reason": reason,
+              "openbook_reply": c.get("openbook_reply")}
     if c.get("first_problem"):
         record["first_problem"] = c["first_problem"]
         record["first_stage"] = c.get("first_stage")
@@ -764,53 +916,68 @@ def keep_record(c, arts_by_id):
             "source": c.get("source", "article"), "kind": c["kind"],
             "article_id": c["article_id"], "topic": c["topic"],
             "rewritten": bool(c.get("rewritten")), "first_problem": c.get("first_problem"),
+            "openbook_reply": c.get("openbook_reply"),
+            "checks": {"code": True, "judge": bool(c.get("judged")), "blind_solve": bool(c.get("solved")),
+                       "open_book": bool(c.get("opened"))},
             "source_title": art["headline"], "source_url": art["url"],
             "source_date": art["published_date"]}
 
 
-def process_topic(topic, arts, taken_before, ask, avoid=(), headlines=(), want=None,
-                  head_words=(), tips=()):
-    """Return (accepted, dropped) for one topic. Each word is checked, and a failed clue
-    gets one rewrite and a second check. Anything still failing is dropped. In a round that
-    asks for one word type (want), a word of the other type is dropped."""
+def generate_candidates(topic, arts, taken, ask, avoid=(), tips=(), follow_up=False):
+    """One word-writing request for a topic, with the code checks on each entry. Returns
+    (candidates, dropped). Candidates still need the judge and the solve."""
     arts_by_id = {a["id"]: a for a in arts}
-
-    def stage_ask(prompt, stage):
-        return ask(prompt, stage, topic)
-
-    def recheck(prompt, stage):
-        return ask(prompt, "recheck-" + stage, topic)
-
     cands, dropped = [], []
-    for w in generate_answers(topic, arts, stage_ask, avoid, want, head_words, tips):
-        taken = taken_before | {c["answer"] for c in cands}
-        if want and clue_type(w["answer"], headlines) != want:
-            dropped.append(drop_record(w, f"this round needs an answer of type {want}", "type"))
-            continue
-        kind, reason = code_check(w, arts_by_id, taken)
+    for w in generate_answers(topic, arts, ask, avoid, tips, follow_up):
+        kind, reason = code_check(w, arts_by_id, taken | {c["answer"] for c in cands})
         if kind == "answer":
             dropped.append(drop_record(w, reason, "code"))
             continue
         w["problem"] = reason if kind == "clue" else None
         w["problem_stage"] = "code"
         cands.append(w)
+    return cands, dropped
 
-    review(cands, arts_by_id, stage_ask, headlines)
+
+def repair(cands, arts_by_id, ask, headlines=()):
+    """Each failed clue gets one rewrite (in batches), then the code check, then the judge and
+    the solve again. The rewrite request does not list answers: it keeps each word's own answer."""
     failed = [c for c in cands if c.get("problem")]
-    if failed:
-        rewrite_clues(failed, arts_by_id, stage_ask)
-        for c in failed:
-            c["problem"] = clue_problem(c, arts_by_id[c["article_id"]])
-            c["problem_stage"] = "code"
-        review(failed, arts_by_id, recheck, headlines)
+    if not failed:
+        return
+    rewrite_clues(failed, arts_by_id, ask)
+    for c in failed:
+        c["problem"] = clue_problem(c, arts_by_id[c["article_id"]])
+        c["problem_stage"] = "code"
+        c["judged"] = c["solved"] = c["opened"] = False
+    recheck = lambda prompt, stage: ask(prompt, "recheck-" + stage)  # noqa: E731
+    review(failed, arts_by_id, recheck, headlines)
 
-    accepted = []
+
+def finalize(cands, arts_by_id):
+    """(accepted, dropped) for candidates. A candidate is accepted only if it passed the judge
+    and the solve (and its rewrite, if it had one, was checked again)."""
+    accepted, dropped = [], []
     for c in cands:
         if c.get("problem"):
-            dropped.append(drop_record(c, c["problem"] + " (after rewrite)", c.get("problem_stage")))
-        else:
+            reason = c["problem"] + (" (after rewrite)" if c.get("rewritten") else "")
+            dropped.append(drop_record(c, reason, c.get("problem_stage")))
+        elif c.get("judged") and c.get("solved") and c.get("opened"):
             accepted.append(keep_record(c, arts_by_id))
+        else:
+            dropped.append(drop_record(c, "not checked: the request limit was reached", "limit"))
     return accepted, dropped
+
+
+def process_topic(topic, arts, taken_before, ask, avoid=(), headlines=(), tips=()):
+    """One topic in one go (the checks are the same as in run): generate, check, repair, finalize.
+    Returns (accepted, dropped)."""
+    arts_by_id = {a["id"]: a for a in arts}
+    cands, dropped = generate_candidates(topic, arts, taken_before, ask, avoid, tips)
+    review(cands, arts_by_id, ask, headlines)
+    repair(cands, arts_by_id, ask, headlines)
+    accepted, more = finalize(cands, arts_by_id)
+    return accepted, dropped + more
 
 
 def limit_people(accepted):
@@ -846,6 +1013,31 @@ def count_crossings(entries):
     """Number of cells that belong to both an across and a down word."""
     counts = collections.Counter(cell for e in entries for cell in entry_cells(e))
     return sum(1 for n in counts.values() if n > 1)
+
+
+def _words_in(text):
+    """The words of a text, lower case, accents removed."""
+    return set(re.findall(r"[a-z]+", fold(text).lower()))
+
+
+def clue_leak(entries):
+    """True if an answer in entries appears in another entry's clue (ignoring case and accents)."""
+    return any(a is not b and a["answer"].lower() in _words_in(b["clue"])
+               for a in entries for b in entries)
+
+
+def choose_grids(grids):
+    """Keep grids with no clue leak. Prefer grids with at most one answer per news article; if
+    there are none, keep grids that have two answers from one article (still no leak). Returns
+    (grids, rule). With no grid without a leak, returns ([], rule) and the caller stops."""
+    clean = [g for g in grids if not clue_leak(g["words"])]
+    one_per_article = [g for g in clean
+                       if len({w["article_id"] for w in g["words"]}) == len(g["words"])]
+    if one_per_article:
+        return one_per_article, "at most one answer per article"
+    if clean:
+        return clean, "two answers per article allowed (no grid with one per article)"
+    return [], "no grid without a clue leak"
 
 
 def build_all_grids(words, seeds):
@@ -905,8 +1097,8 @@ def load_tips(path=MEMORY_PATH):
 def fixed_rules_hash():
     """A hash of everything that must stay fixed: the prompts, the checks and the goal."""
     constants = {k: globals()[k] for k in (
-        "TOPICS", "FANS", "ANSWERS_PER_TOPIC", "MIN_PER_TOPIC", "MIN_PER_TYPE", "MAX_ROUNDS",
-        "MAX_TYPE_ROUNDS", "COPY_WORDS", "WORDS_IN_GRID", "TARGET_SCORE", "MAX_QUOTES",
+        "TOPICS", "FANS", "ANSWERS_PER_TOPIC", "ASK_PER_TYPE", "MIN_PER_TYPE", "MAX_WORD_ROUNDS",
+        "CHECK_BATCH", "REQUEST_LIMIT", "FAILURE_LIMIT", "COPY_WORDS", "WORDS_IN_GRID", "TARGET_SCORE", "MAX_QUOTES",
         "OPENING_PARAGRAPHS", "SENTENCES_PER_PARAGRAPH", "SOURCES")}
     constants["KINDS"] = list(KINDS)
     constants["BANNED_KINDS"] = sorted(BANNED_KINDS)
@@ -916,27 +1108,45 @@ def fixed_rules_hash():
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def chance(chances, fan, word_type):
-    value = chances.get(fan, {}).get(word_type) if isinstance(chances.get(fan), dict) else None
+def box_topic(topic, article_topic):
+    """The topic a word's memory box uses: the word's own topic, or, if that is not one of
+    TOPICS (for example 'other'), the topic of its article."""
+    if topic in TOPICS:
+        return topic
+    if article_topic in TOPICS:
+        return article_topic
+    raise CreatorError(f"no topic for a word: {topic!r} (article {article_topic!r})")
+
+
+def chance(chances, fan, topic, word_type):
+    """A fan's chance for one memory box: fan x topic x type. Missing gives DEFAULT_CHANCE."""
+    try:
+        value = chances[fan][topic][word_type]
+    except (KeyError, TypeError):
+        value = None
     return value if isinstance(value, (int, float)) else DEFAULT_CHANCE
 
 
-def fan_scores(types, chances):
-    """Expected number of words each fan solves: sum of their chances over the grid's words."""
-    return {fan: round(sum(chance(chances, fan, t) for t in types), 4) for fan in FANS}
+def fan_scores(words, chances):
+    """Expected number of words each fan solves: the sum of their chances over the grid's words.
+    words: dicts with topic and type."""
+    return {fan: round(sum(chance(chances, fan, w["topic"], w["type"]) for w in words), 4)
+            for fan in FANS}
 
 
 def distance(scores):
     return sum((s - TARGET_SCORE) ** 2 for s in scores.values())
 
 
-def pick_best(grids, prefer_type=None):
+def pick_best(grids, prefer_box=None):
     """Closest scores to 5.5. Ties: more crossings, then lowest seed. In training rounds
-    (prefer_type given) grids with at least one word of that type are preferred."""
+    (prefer_box given, as (topic, type)) grids with at least one word of that box are preferred."""
     pool = grids
-    if prefer_type:
-        with_type = [g for g in grids if any(w["type"] == prefer_type for w in g["words"])]
-        pool = with_type or grids
+    if prefer_box:
+        topic, word_type = prefer_box
+        with_box = [g for g in grids
+                    if any(w["topic"] == topic and w["type"] == word_type for w in g["words"])]
+        pool = with_box or grids
     return min(pool, key=lambda g: (round(distance(g["scores"]), 9), -g["crossings"], g["seed"]))
 
 
@@ -960,7 +1170,7 @@ def type_counts(accepted, headlines):
 def short_types(accepted, headlines):
     """Types with fewer than MIN_PER_TYPE words, article_only first (it is the harder one)."""
     counts = type_counts(accepted, headlines)
-    return [t for t in ("article_only", "headline") if counts[t] < MIN_PER_TYPE]
+    return [t for t in ("article_only", "headline") if counts[t] < MIN_PER_TYPE[t]]
 
 
 def load_day(date_str, news_dir=NEWS_DIR):
@@ -971,61 +1181,93 @@ def load_day(date_str, news_dir=NEWS_DIR):
         return json.load(f)
 
 
+def build_words(articles, headlines, ask, tips_by_topic):
+    """Word rounds for all three topics. Round 1 writes words for every topic. Later rounds (at
+    most MAX_WORD_ROUNDS in all) write again only for topics that are still short: fewer than
+    MIN_PER_TYPE headline or article_only words. Each round's clues are checked together, in
+    batches. At REQUEST_LIMIT, the words not fully checked are dropped and the rest is kept.
+    Returns (accepted_by_topic, dropped, rounds_by_topic, limit_hit)."""
+    all_by_id = {a["id"]: a for a in articles}
+    topic_arts = {t: topic_articles(articles, t) for t in TOPICS}
+    accepted = {t: [] for t in TOPICS}
+    dropped, rounds, used = [], {t: 0 for t in TOPICS}, []
+    round_cands, limit_hit = [], False
+
+    def is_short(topic):
+        counts = type_counts(accepted[topic], headlines)
+        return any(counts[t] < MIN_PER_TYPE[t] for t in MIN_PER_TYPE)
+
+    try:
+        for round_no in range(1, MAX_WORD_ROUNDS + 1):
+            todo = [t for t in TOPICS if round_no == 1 or is_short(t)]
+            if not todo:
+                break
+            round_cands = []
+            for topic in todo:
+                rounds[topic] += 1
+                taken = {w["answer"] for t in TOPICS for w in accepted[t]}
+                taken |= {c["answer"] for c in round_cands}
+                cands, drp = generate_candidates(topic, topic_arts[topic], taken, ask, avoid=list(used),
+                                                 tips=tips_by_topic.get(topic, ()),
+                                                 follow_up=round_no > 1)
+                used += [c["answer"] for c in cands] + [d["answer"] for d in drp]
+                dropped += drp
+                round_cands += cands
+            review(round_cands, all_by_id, ask, headlines)
+            repair(round_cands, all_by_id, ask, headlines)
+            ok, drp = finalize(round_cands, all_by_id)
+            dropped += drp
+            for rec in ok:
+                accepted[rec["topic"]].append(rec)
+            round_cands = []
+    except RequestLimitReached as e:
+        limit_hit = True
+        print(f"  {e}: stopping, keeping the words that passed every check", flush=True)
+        ok, drp = finalize(round_cands, all_by_id)
+        dropped += drp
+        for rec in ok:
+            accepted[rec["topic"]].append(rec)
+    return accepted, dropped, rounds, limit_hit
+
+
+def steps_summary():
+    """Requests, replies used and cache hits for each step (stage) of this puzzle."""
+    names = sorted(set(REQUESTS) | set(CALLS) | set(CACHED))
+    return {n: {"requests": REQUESTS[n], "replies_used": CALLS[n], "cached": CACHED[n]} for n in names}
+
+
 def run(date_str, ask, news_dir=NEWS_DIR, out_dir=PUZZLE_DIR, memory_path=MEMORY_PATH,
-        seeds=SEEDS, prefer_type=None, name=None):
+        seeds=SEEDS, prefer_box=None, name=None):
     """Build the puzzle. Returns (puzzle, details). Saves only when everything succeeded.
-    prefer_type: training rounds only (grids with a word of that type are preferred).
+    prefer_box: training rounds only, (topic, type): grids with a word in that box are preferred.
     name: the file name and puzzle_id (for example final-1); default is the date."""
     started = time.monotonic()
     for counter in (TIMINGS, CALLS, REQUESTS, CACHED, TOKENS):
         counter.clear()
+    FAILURES.clear()
     topic_tips = load_tips(memory_path)
     day = load_day(date_str, news_dir)
     articles = day["articles"]
-
     headlines = [a["headline"] for a in articles]
-    head_words = headline_words(headlines)
-    accepted, dropped, taken = [], [], set()
-    shortages, type_rounds = {}, {}
+
+    BUDGET["active"] = True
+    try:
+        by_topic, dropped, rounds, limit_hit = build_words(articles, headlines, ask, topic_tips)
+    finally:
+        BUDGET["active"] = False
+
+    shortages, accepted = {}, []
     for topic in TOPICS:
-        arts = topic_articles(articles, topic)
-        acc, drp = process_topic(topic, arts, taken, ask, headlines=headlines,
-                                 tips=topic_tips.get(topic, ()))
-        for _ in range(MAX_ROUNDS - 1):
-            if len(acc) >= MIN_PER_TOPIC:
-                break
-            # too few good words: another round, avoiding the answers already tried
-            tried = [w["answer"] for w in acc] + [d["answer"] for d in drp]
-            more, more_drp = process_topic(topic, arts, taken | {w["answer"] for w in acc}, ask,
-                                           avoid=tried, headlines=headlines,
-                                           tips=topic_tips.get(topic, ()))
-            acc, drp = acc + more, drp + more_drp
-        acc, too_many = limit_people(acc)
-        acc_drop = drp + too_many
-        # each topic needs MIN_PER_TYPE of each word type: extra rounds ask for the short type
-        type_rounds[topic] = 0
-        for _ in range(MAX_TYPE_ROUNDS):
-            short = short_types(acc, headlines)
-            if not short:
-                break
-            want = short[0]
-            tried = [w["answer"] for w in acc] + [d["answer"] for d in acc_drop]
-            more, more_drp = process_topic(topic, arts, taken | {w["answer"] for w in acc}, ask,
-                                           avoid=tried, headlines=headlines, want=want,
-                                           head_words=head_words,
-                                           tips=topic_tips.get(topic, ()))
-            type_rounds[topic] += 1
-            acc, too_many = limit_people(acc + more)
-            acc_drop = acc_drop + more_drp + too_many
+        acc, too_many = limit_people(by_topic[topic])
+        dropped += too_many
         counts = type_counts(acc, headlines)
-        shortages[topic] = {t: MIN_PER_TYPE - n for t, n in counts.items() if n < MIN_PER_TYPE}
+        shortages[topic] = {t: MIN_PER_TYPE[t] - n for t, n in counts.items() if n < MIN_PER_TYPE[t]}
         if shortages[topic]:
             print(f"  SHORT {topic}: {shortages[topic]} (continuing with what we have)", flush=True)
         accepted += acc
-        dropped += acc_drop
-        taken |= {w["answer"] for w in acc}
     if len(accepted) < WORDS_IN_GRID:
-        raise CreatorError(f"only {len(accepted)} usable words; a grid needs {WORDS_IN_GRID}")
+        why = " The Gemini request limit was reached." if limit_hit else ""
+        raise CreatorError(f"only {len(accepted)} usable words; a grid needs {WORDS_IN_GRID}.{why}")
 
     for w in accepted:
         w["type"] = clue_type(w["answer"], headlines)
@@ -1035,12 +1277,14 @@ def run(date_str, ask, news_dir=NEWS_DIR, out_dir=PUZZLE_DIR, memory_path=MEMORY
     TIMINGS["grid"] = time.monotonic() - grid_started
     print(f"  grid: {len(grids)} unique grids from {grid_stats['seeds_tried']} seeds "
           f"in {TIMINGS['grid']:.1f}s", flush=True)
+    grids, grid_rule = choose_grids(grids)
+    print(f"  grid rule: {grid_rule}; {len(grids)} grids left", flush=True)
     if not grids:
-        raise CreatorError("no grid could be built from these words")
+        raise CreatorError("no grid could be built from these words without a clue leak")
     chances, memory_status = load_chances(memory_path)
     for g in grids:
-        g["scores"] = fan_scores([w["type"] for w in g["words"]], chances)
-    best = pick_best(grids, prefer_type)
+        g["scores"] = fan_scores(g["words"], chances)
+    best = pick_best(grids, prefer_box)
 
     puzzle = {
         "puzzle_id": name or f"creator-{date_str}",
@@ -1064,6 +1308,7 @@ def run(date_str, ask, news_dir=NEWS_DIR, out_dir=PUZZLE_DIR, memory_path=MEMORY
         "fact_quotes": {w["id"]: w["fact_quotes"] for w in best["words"]},
         "memory": memory_status,
         "grid_stats": grid_stats,
+        "grid_rule": grid_rule,
         "pool": [{"answer": w["answer"], "clue": w["clue"], "topic": w["topic"],
                   "type": w["type"], "kind": w["kind"], "fact_quotes": w["fact_quotes"],
                   "article_id": w["article_id"], "source_title": w["source_title"],
@@ -1078,7 +1323,11 @@ def run(date_str, ask, news_dir=NEWS_DIR, out_dir=PUZZLE_DIR, memory_path=MEMORY
             "per_kind": dict(collections.Counter(w["kind"] for w in accepted)),
         },
         "shortages": shortages,
-        "type_rounds": type_rounds,
+        "rounds_by_topic": rounds,
+        "request_limit": REQUEST_LIMIT, "failure_limit": FAILURE_LIMIT,
+        "request_limit_reached": limit_hit,
+        "requests_by_step": steps_summary(),
+        "failed_requests": list(FAILURES),
         "rejected": dropped,
         "rewritten_and_kept": [w["answer"] for w in accepted if w["rewritten"]],
         "seconds": round(time.monotonic() - started, 1),
@@ -1179,7 +1428,9 @@ def print_summary(puzzle, details, seconds):
         print(f"  {w['answer']:<10} " + "  |  ".join(details["fact_quotes"][w["id"]]))
     print("\nPOOL SIZES:", details["pool_sizes"])
     print("TOPIC x TYPE:", details["pool_sizes"]["per_topic_type"])
-    print("TYPE ROUNDS:", details["type_rounds"], " SHORTAGES:", details["shortages"] or "none")
+    print("ROUNDS BY TOPIC:", details["rounds_by_topic"], " SHORTAGES:", details["shortages"] or "none")
+    print("REQUESTS:", details["gemini"]["requests"], "of", details["request_limit"],
+          "(limit reached)" if details["request_limit_reached"] else "")
     print("\nREJECTED (%d)" % len(details["rejected"]))
     for d in details["rejected"]:
         print(f"  {d['topic']:<16} {d['answer']:<10} [{d['stage']}] {d['reason']}")
