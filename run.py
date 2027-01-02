@@ -5,7 +5,8 @@ Usage:
     python3 run.py --dates D1 D2 ... --out FOLDER
     python3 run.py --resume                 continue after a stop (rounds already done are skipped)
     python3 run.py --reset                  back up the old memory and start again
-    python3 run.py --final DATE ID          one puzzle, saved as ID.json, with memory read-only
+    python3 run.py --final DATE ID          one puzzle, built, played and checked; saved as ID.json
+                                            (with plays), memory read-only
     python3 run.py --untrained DATE ID      the same with empty memory, in FOLDER/baseline/
 
 Each training round: creator builds the puzzle (preferring the least-tried topic and word type), the
@@ -19,7 +20,9 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 
+import check_puzzle
 import creator
 import learn
 import player
@@ -106,7 +109,21 @@ def run_rounds(dates, out, ask, ollama, news_dir, resume=False, reset=False, see
     return 0
 
 
-def run_final(date, name, out, ask, news_dir, mem_path, seeds=creator.SEEDS):
+def play_and_save(date, puzzle, details, out, name, news_dir, ollama):
+    """The locked player plays the built puzzle. player.play_day reads DATE.json from a folder,
+    so the puzzle is copied into a temporary folder for the game; nothing else is changed. The
+    plays go into out/NAME.json, and the clue texts each fan saw into out/NAME.player-texts.json.
+    Returns the puzzle with its plays."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, f"{date}.json"), "w", encoding="utf-8") as f:
+            json.dump(puzzle, f, ensure_ascii=False, indent=2)
+        played, texts = player.play_day(date, ask=ollama, puzzle_dir=tmp, news_dir=news_dir)
+    creator.save_outputs(out, name, played, details)
+    player.save_json(os.path.join(out, f"{name}.player-texts.json"), texts)
+    return played
+
+
+def run_final(date, name, out, ask, news_dir, mem_path, seeds=creator.SEEDS, ollama=None):
     if not os.path.exists(mem_path):
         print(f"no memory at {mem_path}. Run the training rounds first.")
         return 2
@@ -123,12 +140,23 @@ def run_final(date, name, out, ask, news_dir, mem_path, seeds=creator.SEEDS):
     except creator.CreatorError as e:
         print(f"STOPPED: {e}")
         return 1
+    try:
+        puzzle = play_and_save(date, puzzle, details, out, name, news_dir,
+                               ollama or player.ollama_ask)
+    except player.PlayerError as e:
+        print(f"STOPPED: {e}")
+        print(f"{name}.json was saved without plays: the player did not finish.")
+        return 1
     if file_hash(mem_path) != before:
         print("ERROR: memory changed during the final puzzle")
         return 1
     creator.print_summary(puzzle, details, details["seconds"])
-    print(f"saved {os.path.join(out, name + '.json')}; memory unchanged")
-    return 0
+    problems = check_puzzle.check(puzzle)
+    for p in problems:
+        print("  check:", p)
+    print(f"saved {os.path.join(out, name + '.json')} with plays; memory unchanged")
+    print("check_puzzle: " + ("PASS" if not problems else "FAIL"))
+    return 0 if not problems else 1
 
 
 COMPARE_TOP = 10          # each side plays its best this many grids of each day
@@ -161,14 +189,17 @@ def compare_metrics(scores):
 
 
 def parse_pools(pairs):
-    """'DATE=FOLDER' pairs -> [(date, folder)]. Each DATE must be a real calendar date (YYYY-MM-DD)."""
+    """'DATE=WHERE' pairs -> [(date, details_path)]. WHERE is a folder holding DATE.details.json
+    (a training round) or the details file itself (a final run, e.g. final-1.details.json).
+    Each DATE must be a real calendar date (YYYY-MM-DD)."""
     out = []
     for item in pairs:
         if "=" not in item:
-            raise SystemExit(f"--pools needs DATE=FOLDER pairs, got {item!r}")
-        date, folder = item.split("=", 1)
+            raise SystemExit(f"--pools needs DATE=FOLDER or DATE=FILE.details.json pairs, got {item!r}")
+        date, where = item.split("=", 1)
         dt.date.fromisoformat(date)
-        out.append((date, folder))
+        path = where if where.endswith(".json") else os.path.join(where, f"{date}.details.json")
+        out.append((date, path))
     return out
 
 
@@ -179,8 +210,8 @@ def run_compare(pairs, memory_path, out, ollama, news_dir, seeds=creator.SEEDS, 
     memory = read_memory_read_only(memory_path)
     sides = {"trained": memory["chances"], "untrained": learn.new_memory()["chances"]}
     records = []
-    for date, folder in parse_pools(pairs):
-        with open(os.path.join(folder, f"{date}.details.json"), encoding="utf-8") as f:
+    for date, details_path in parse_pools(pairs):
+        with open(details_path, encoding="utf-8") as f:
             pool = json.load(f)["pool"]
         grids, _ = creator.build_all_grids(pool, seeds, target=creator.GRID_TARGET)
         grids, rule = creator.choose_grids(grids)
@@ -246,8 +277,9 @@ def main(argv, ask=None, ollama=None, news_dir=creator.NEWS_DIR, seeds=creator.S
     parser.add_argument("--compare", action="store_true",
                         help="trained vs untrained on saved word pools; the player plays them (no Gemini)")
     parser.add_argument("--memory", help="with --compare: the trained memory.json")
-    parser.add_argument("--pools", nargs="+", metavar="DATE=FOLDER",
-                        help="with --compare: a folder with DATE.details.json holding the word pool")
+    parser.add_argument("--pools", nargs="+", metavar="DATE=WHERE",
+                        help="with --compare: a folder with DATE.details.json, or a details file "
+                             "such as final-1.details.json, holding the word pool")
     args = parser.parse_args(argv)
     if args.compare:
         if not args.memory or not args.pools:
@@ -263,7 +295,7 @@ def main(argv, ask=None, ollama=None, news_dir=creator.NEWS_DIR, seeds=creator.S
     if args.final:
         date, name = args.final
         return run_final(date, name, out, ask, news_dir, os.path.join(out, learn.MEMORY_NAME),
-                         seeds)
+                         seeds, ollama=ollama)
     if args.untrained:
         date, name = args.untrained
         baseline = os.path.join(out, "baseline")
@@ -271,7 +303,7 @@ def main(argv, ask=None, ollama=None, news_dir=creator.NEWS_DIR, seeds=creator.S
         if not os.path.exists(mem):
             learn.save_memory(baseline, learn.new_memory())
             print(f"created empty memory at {mem}")
-        return run_final(date, name, baseline, ask, news_dir, mem, seeds)
+        return run_final(date, name, baseline, ask, news_dir, mem, seeds, ollama=ollama)
     return run_rounds(args.dates, out, ask, ollama, news_dir, resume=args.resume, reset=args.reset,
                       seeds=seeds)
 

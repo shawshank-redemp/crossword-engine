@@ -486,5 +486,75 @@ class LearningRules(unittest.TestCase):
         self.assertEqual(learn.least_tried_box(memory), ("current_affairs", "article_only"))
 
 
+class CreatorChangesInLog(unittest.TestCase):
+    """The log says what the creator changed each round: the 3 boxes that changed most, the tips
+    added (or none), the box preferred next, and the headline/article mix of the puzzle."""
+
+    def test_the_round_entry_and_memory_agree_on_the_preferred_box(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_round(tmp, [play("sports_fan", [{"word": "1A", "guess": "CATS"}])])
+            save_new_memory(tmp)
+            entry = learn.learn_round(tmp, 1, DATE, FakeLearnGemini(fine=True))
+            after = learn.read_memory(os.path.join(tmp, learn.MEMORY_NAME))
+        cc = entry["creator_changes"]
+        self.assertEqual(cc["tips_added"], [])                               # "none" in the log
+        self.assertEqual(cc["prefer_next"],
+                         dict(zip(("topic", "type"), learn.least_tried_box(after))))
+        self.assertLessEqual(len(cc["biggest_changes"]), 3)
+
+    def test_the_mix_counts_the_headline_and_article_words_of_the_puzzle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_round(tmp, [play("sports_fan", [{"word": "1A", "guess": "CATS"}])])
+            save_new_memory(tmp)
+            entry = learn.learn_round(tmp, 1, DATE, FakeLearnGemini(fine=True))
+        mix = entry["creator_changes"]["mix"]
+        self.assertEqual(mix["sports"], {"headline": 0, "article_only": 1})
+        self.assertEqual(mix["entertainment"], {"headline": 1, "article_only": 0})
+        self.assertEqual(mix["current_affairs"], {"headline": 1, "article_only": 0})
+
+    def test_biggest_changes_are_the_three_largest_in_order(self):
+        before = learn.new_memory()["chances"]
+        after = json.loads(json.dumps(before))
+        after["sports_fan"]["sports"]["headline"] = 0.9               # +0.4
+        after["entertainment_fan"]["sports"]["article_only"] = 0.1    # -0.4 (tie: fan order)
+        after["sports_fan"]["current_affairs"]["headline"] = 0.3      # -0.2
+        after["current_affairs_fan"]["entertainment"]["headline"] = 0.55   # +0.05
+        rows = learn.biggest_changes(before, after)
+        self.assertEqual([(r["fan"], r["topic"], r["type"]) for r in rows],
+                         [("sports_fan", "sports", "headline"),
+                          ("entertainment_fan", "sports", "article_only"),
+                          ("sports_fan", "current_affairs", "headline")])
+        self.assertEqual(rows[0]["before"], 0.5)
+        self.assertEqual(rows[0]["after"], 0.9)
+
+    def test_no_change_gives_no_rows(self):
+        before = learn.new_memory()["chances"]
+        self.assertEqual(learn.biggest_changes(before, before), [])
+
+    def test_the_log_markdown_has_the_creator_section(self):
+        entry = {"round": 1, "news_date": DATE, "predicted_scores": {f: 4.0 for f in creator.FANS},
+                 "real_scores": {f: 4 for f in creator.FANS}, "misses": [], "clue_notes": [],
+                 "chances_before": learn.new_memory()["chances"],
+                 "chances_after": learn.new_memory()["chances"], "tips_added": [],
+                 "tips_rejected": [], "tips_removed": [], "gemini_calls_learn": 0,
+                 "gemini_requests_creator": 0,
+                 "hashes": {"fixed_rules_sha256": "x", "player_sha256": "y"},
+                 "creator_changes": {
+                     "biggest_changes": [{"fan": "sports_fan", "topic": "sports", "type": "headline",
+                                          "before": 0.5, "after": 0.9, "change": 0.4}],
+                     "tips_added": [], "prefer_next": {"topic": "current_affairs", "type": "article_only"},
+                     "mix": {"sports": {"headline": 0, "article_only": 1},
+                             "entertainment": {"headline": 1, "article_only": 0},
+                             "current_affairs": {"headline": 1, "article_only": 0}}}}
+        md = learn.markdown([entry])
+        self.assertIn("What the creator changed:", md)
+        self.assertIn("- sports_fan sports headline: 0.5 -> 0.9 (change +0.4)", md)
+        self.assertIn("- Tips added: none", md)
+        self.assertIn("- Box preferred next round: current_affairs article_only", md)
+        self.assertIn("- Headline/article mix in this puzzle: sports: 0 headline, 1 article_only; "
+                      "entertainment: 1 headline, 0 article_only; current_affairs: 1 headline, "
+                      "0 article_only", md)
+
+
 if __name__ == "__main__":
     unittest.main()

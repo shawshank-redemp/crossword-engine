@@ -155,6 +155,12 @@ class ComparePieces(unittest.TestCase):
         with self.assertRaises(ValueError):
             run.parse_pools(["2026-13-01=pool_folder"])
 
+    def test_a_pool_can_be_a_folder_or_a_final_run_details_file(self):
+        self.assertEqual(run.parse_pools(["2026-12-23=/tmp/pools"]),
+                         [("2026-12-23", os.path.join("/tmp/pools", "2026-12-23.details.json"))])
+        self.assertEqual(run.parse_pools(["2026-12-23=/tmp/out/final-1.details.json"]),
+                         [("2026-12-23", "/tmp/out/final-1.details.json")])
+
     def test_pairs_need_an_equals_sign(self):
         with self.assertRaises(SystemExit):
             run.parse_pools(["2026-12-15"])

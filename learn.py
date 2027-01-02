@@ -441,6 +441,8 @@ def learn_round(out_dir, round_no, date, ask, memory_path=None):
     memory["rounds_done"] = round_no
     check_guard(memory)                                # the guard again, just before saving
 
+    tips_added = [{"text": t["text"], "topic": t["topic"], "from_word": t["from_word"]}
+                  for t in new_items + retries if t in kept]
     entry = {
         "round": round_no, "news_date": date,
         "predicted_scores": details["predicted_scores"],
@@ -452,8 +454,9 @@ def learn_round(out_dir, round_no, date, ask, memory_path=None):
         "clue_notes": notes,
         "tip_retries": retry_log,
         "chances_before": before, "chances_after": memory["chances"],
-        "tips_added": [{"text": t["text"], "topic": t["topic"], "from_word": t["from_word"]}
-                       for t in new_items + retries if t in kept],
+        "creator_changes": creator_changes(before, memory["chances"], puzzle, details, tips_added,
+                                           memory),
+        "tips_added": tips_added,
         "tips_rejected": [{"text": t["text"], "topic": t["topic"], "origin": t["origin"],
                            "reason": t["reason"]} for t in rejected],
         "tips_removed": [{"text": t["text"], "topic": t["topic"], "reason": t["reason"]}
@@ -466,6 +469,35 @@ def learn_round(out_dir, round_no, date, ask, memory_path=None):
     save_memory(out_dir, memory, round_no)
     append_log(out_dir, entry)
     return entry
+
+
+def biggest_changes(before, after, count=3):
+    """The boxes whose chance changed most in the round, largest change first. Ties keep the
+    order fan, topic, type. Only boxes that changed are listed."""
+    rows = []
+    for fan in creator.FANS:
+        for topic in creator.TOPICS:
+            for t in TYPES:
+                b, a = before[fan][topic][t], after[fan][topic][t]
+                if a != b:
+                    rows.append({"fan": fan, "topic": topic, "type": t, "before": b, "after": a,
+                                 "change": round(a - b, 4)})
+    rows.sort(key=lambda r: -abs(r["change"]))
+    return rows[:count]
+
+
+def creator_changes(before, after, puzzle, details, tips_added, memory):
+    """What the creator changed this round, for the log: the 3 boxes that changed most, the tips
+    added, the box the next round will prefer, and the headline/article mix of this puzzle per
+    topic. Only reads the round's files and memory; no Gemini call."""
+    mix = {topic: {t: 0 for t in TYPES} for topic in creator.TOPICS}
+    for w in puzzle["words"]:
+        mix.setdefault(w["topic"], {t: 0 for t in TYPES})[details["word_types"][w["id"]]] += 1
+    prefer = least_tried_box(memory)
+    return {"biggest_changes": biggest_changes(before, after),
+            "tips_added": [t["text"] for t in tips_added],
+            "prefer_next": {"topic": prefer[0], "type": prefer[1]},
+            "mix": mix}
 
 
 def append_log(out_dir, entry):
@@ -499,6 +531,22 @@ def markdown(entries):
                     lines.append(f"- {f} {topic} {t}: {e['chances_before'][f][topic][t]} -> "
                                  f"{e['chances_after'][f][topic][t]}")
         lines.append("")
+        cc = e.get("creator_changes")
+        if cc:
+            lines.append("What the creator changed:")
+            for c in cc["biggest_changes"]:
+                lines.append(f"- {c['fan']} {c['topic']} {c['type']}: {c['before']} -> {c['after']} "
+                             f"(change {c['change']:+})")
+            if not cc["biggest_changes"]:
+                lines.append("- no box changed")
+            lines.append("- Tips added: " + ("; ".join(cc["tips_added"]) if cc["tips_added"] else "none"))
+            lines.append(f"- Box preferred next round: {cc['prefer_next']['topic']} "
+                         f"{cc['prefer_next']['type']}")
+            mix = "; ".join(f"{topic}: {cc['mix'][topic].get('headline', 0)} headline, "
+                            f"{cc['mix'][topic].get('article_only', 0)} article_only"
+                            for topic in cc["mix"])
+            lines.append(f"- Headline/article mix in this puzzle: {mix}")
+            lines.append("")
         for key, title in (("tips_added", "Tips added"), ("tips_rejected", "Tips rejected"),
                            ("tips_removed", "Tips removed")):
             lines.append(f"{title}:")

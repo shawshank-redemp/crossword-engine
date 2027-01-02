@@ -1,4 +1,9 @@
-"""Build one 9x9 crossword from one day's news (first half of the creator agent).
+"""The creator: builds one 9x9 crossword from one day's news.
+
+Gemini writes candidate words and clues from the articles. Each clue is checked by code, then
+by the judge, a news-free solver and an open-book solver; a failed clue gets one rewrite and
+all checks again. The words that pass are placed on a grid (grid.py) and the grid closest to
+the target fan scores is saved with the puzzle and its details.
 
 Usage:
     python3 creator.py --test          # one tiny Gemini call
@@ -1092,15 +1097,22 @@ def load_tips(path=MEMORY_PATH):
 
 
 def fixed_rules_hash():
-    """A hash of everything that must stay fixed: the prompts, the checks and the goal."""
+    """A hash of everything that must stay fixed: the prompts and rule texts, the checks, the
+    word limits, the grid search settings and the goal. Timing and retry settings (LONG_WAITS,
+    TIMEOUT_SECONDS and so on) are not included: they change speed, not the puzzles."""
     constants = {k: globals()[k] for k in (
         "TOPICS", "FANS", "ANSWERS_PER_TOPIC", "ASK_PER_TYPE", "MIN_PER_TYPE", "MAX_WORD_ROUNDS",
-        "CHECK_BATCH", "REQUEST_LIMIT", "FAILURE_LIMIT", "COPY_WORDS", "WORDS_IN_GRID", "TARGET_SCORE", "MAX_QUOTES",
-        "OPENING_PARAGRAPHS", "SENTENCES_PER_PARAGRAPH", "SOURCES")}
+        "CHECK_BATCH", "REQUEST_LIMIT", "FAILURE_LIMIT", "COPY_WORDS", "WORDS_IN_GRID", "TARGET_SCORE",
+        "DEFAULT_CHANCE", "MAX_QUOTES", "MAX_CLUE_WORDS", "OPENING_PARAGRAPHS",
+        "SENTENCES_PER_PARAGRAPH", "SOURCES", "MIN_PRIMARY_ARTICLES", "PUBLIC_PERSON",
+        "GRID_ATTEMPTS", "MAX_SEEDS", "GRID_TARGET")}
     constants["KINDS"] = list(KINDS)
     constants["BANNED_KINDS"] = sorted(BANNED_KINDS)
-    text = json.dumps([ANSWER_RULES, JUDGE_RULES, SOLVE_RULES, REWRITE_RULES, constants,
-                       SENSITIVE.pattern, META_WORDS.pattern, BLANK.pattern],
+    constants["MONTHS_AND_DAYS"] = sorted(MONTHS_AND_DAYS)
+    constants["SENTENCE_END"] = sorted(SENTENCE_END)
+    text = json.dumps([ANSWER_RULES, JUDGE_RULES, SOLVE_RULES, OPENBOOK_RULES, REWRITE_RULES, constants,
+                       SENSITIVE.pattern, DEATH_VIOLENCE.pattern, META_WORDS.pattern, BLANK.pattern,
+                       NUMBER.pattern, NAME_WORD.pattern],
                       sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
