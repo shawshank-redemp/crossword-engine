@@ -68,7 +68,9 @@ BANNED_KINDS = {"child", "private_person"}   # never used as answers
 PUBLIC_PERSON = "public_person"              # at most half of a topic's answers
 MIN_PRIMARY_ARTICLES = 3   # below this, a topic also gets feature articles
 WORDS_IN_GRID = 8
-SEEDS = range(200)
+MAX_SEEDS = 1000                 # grid search: seeds 0, 1, 2, ... at most this many
+GRID_TARGET = 50                 # stop the search once this many usable grids are found
+SEEDS = range(MAX_SEEDS)
 TARGET_SCORE = 5.5
 DEFAULT_CHANCE = 0.5
 
@@ -1040,13 +1042,17 @@ def choose_grids(grids):
     return [], "no grid without a clue leak"
 
 
-def build_all_grids(words, seeds):
-    """Build one grid per seed. Skips seeds with no grid, and grids already seen."""
+def build_all_grids(words, seeds, target=None):
+    """Build one grid per seed, in the order of seeds. Skips seeds with no grid, and grids already
+    seen. With target, stops as soon as choose_grids keeps at least that many usable grids.
+    Returns (grids, stats): stats has the seeds tried, the usable grids and the duplicates."""
     pool = [w["answer"] for w in words]
     by_answer = {w["answer"]: w for w in words}
     grids, seen = [], set()
-    failures = repeats = 0
+    failures = repeats = tried = 0
+    usable = 0
     for seed in seeds:
+        tried += 1
         try:
             res = build_grid(pool, seed=seed, max_attempts=GRID_ATTEMPTS)
         except GridError:
@@ -1061,8 +1067,15 @@ def build_all_grids(words, seeds):
                        row=e["row"], col=e["col"]) for e in res["words"]]
         grids.append({"seed": seed, "grid": res["grid"], "words": placed,
                       "crossings": count_crossings(res["words"])})
-    stats = {"seeds_tried": len(list(seeds)), "grid_failures": failures,
-             "repeats_skipped": repeats, "unique_grids": len(grids)}
+        if target is not None:
+            usable = len(choose_grids(grids)[0])
+            if usable >= target:
+                break
+    if target is None:
+        usable = len(choose_grids(grids)[0])
+    stats = {"seeds_tried": tried, "grid_failures": failures, "repeats_skipped": repeats,
+             "unique_grids": len(grids), "usable_grids": usable, "target_usable": target,
+             "max_seeds": MAX_SEEDS}
     return grids, stats
 
 
@@ -1273,7 +1286,7 @@ def run(date_str, ask, news_dir=NEWS_DIR, out_dir=PUZZLE_DIR, memory_path=MEMORY
         w["type"] = clue_type(w["answer"], headlines)
 
     grid_started = time.monotonic()
-    grids, grid_stats = build_all_grids(accepted, seeds)
+    grids, grid_stats = build_all_grids(accepted, seeds, target=GRID_TARGET)
     TIMINGS["grid"] = time.monotonic() - grid_started
     print(f"  grid: {len(grids)} unique grids from {grid_stats['seeds_tried']} seeds "
           f"in {TIMINGS['grid']:.1f}s", flush=True)

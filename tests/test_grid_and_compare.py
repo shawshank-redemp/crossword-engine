@@ -182,7 +182,7 @@ class CompareRun(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
-    def fake_grids(self, pool, seeds):
+    def fake_grids(self, pool, seeds, target=None):
         grids = []
         for seed in range(30):
             words = [dict(w, id=w["answer"].lower(), direction="across", row=0, col=0)

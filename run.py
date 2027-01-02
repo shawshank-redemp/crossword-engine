@@ -185,7 +185,7 @@ def run_compare(pairs, memory_path, out, ollama, news_dir, seeds=creator.SEEDS, 
     for date, folder in parse_pools(pairs):
         with open(os.path.join(folder, f"{date}.details.json"), encoding="utf-8") as f:
             pool = json.load(f)["pool"]
-        grids, _ = creator.build_all_grids(pool, seeds)
+        grids, _ = creator.build_all_grids(pool, seeds, target=creator.GRID_TARGET)
         grids, rule = creator.choose_grids(grids)
         if not grids:
             raise SystemExit(f"{date}: no grid without a clue leak from this pool")
