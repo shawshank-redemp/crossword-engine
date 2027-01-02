@@ -42,7 +42,6 @@ TOPIC_SECTIONS = {
     "current_affairs": ["politics", "business", "technology", "world"],
 }
 ENTERTAINMENT_FALLBACK = ["culture"]   # used only if entertainment is short
-MAIN_SECTIONS = [s for secs in TOPIC_SECTIONS.values() for s in secs]
 
 # Guardian "tone" tags, in the order they are used.
 TONE_NEWS = {"news", "matchreports"}      # first choice
@@ -69,13 +68,6 @@ def day_rule_error(day, final=False):
 
 
 # ---------- topic mapping ----------
-
-def topic_for_section(section):
-    """Topic for a main section, or None if the section is not used."""
-    for topic, secs in TOPIC_SECTIONS.items():
-        if section in secs:
-            return topic
-    return None
 
 
 # ---------- tone ----------

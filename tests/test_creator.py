@@ -144,75 +144,11 @@ class JudgeAndSolve(unittest.TestCase):
         self.assertEqual(creator.solve_reasons([item("FERRY", "Boat")], ARTS, lambda p, s: solve(p)), {})
 
 
-class ProcessTopic(unittest.TestCase):
-    def test_made_up_quote_still_accepts_the_word(self):
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat on the water",
-                                        "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
-            judge=lambda p: {"results": [{"i": 0, "verdict": "not_true",
-                                          "quote": "Made up sentence."}]},
-            solutions={"Boat on the water": ["BARGE"]})
-        accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
-        self.assertEqual([w["answer"] for w in accepted], ["FERRY"])
-        self.assertEqual(dropped, [])
-        self.assertEqual(fake.calls["rewrite"], 0)
-
-    def test_rewrite_then_pass(self):
-        judge_calls = []
-
-        def judge(prompt):
-            judge_calls.append(1)
-            if len(judge_calls) == 1:
-                return {"results": [{"i": 0, "verdict": "not_true",
-                                     "quote": "the ferry crew cheered"}]}
-            return {"results": [{"i": 0, "verdict": "ok", "quote": ""}]}
-
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat", "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
-            judge=judge, solutions={"Rewritten clue": ["BARGE"]})
-        accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
-        self.assertEqual(dropped, [])
-        self.assertEqual(accepted[0]["clue"], "Rewritten clue")
-        self.assertTrue(accepted[0]["rewritten"])
-        self.assertEqual(fake.calls["rewrite"], 1)
-
-    def test_rewrite_then_drop(self):
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat", "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
-            judge=lambda p: {"results": [{"i": 0, "verdict": "not_true",
-                                          "quote": "the ferry crew cheered"}]},
-            solutions={})
-        accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
-        self.assertEqual(accepted, [])
-        self.assertEqual(len(dropped), 1)
-        self.assertIn("after rewrite", dropped[0]["reason"])
-        self.assertIn("ferry crew cheered", dropped[0]["first_problem"])
-        self.assertEqual(fake.calls["rewrite"], 1)   # exactly one rewrite, never more
-
-    def test_answer_inside_clue_gets_one_rewrite(self):
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "A ferry", "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
-            solutions={"Rewritten clue": ["BARGE"]})
-        accepted, _ = creator.process_topic("sports", [ART], set(), fake)
-        self.assertEqual(accepted[0]["clue"], "Rewritten clue")
-        self.assertEqual(fake.calls["rewrite"], 1)
-
-
 ART_ONCE = dict(ART, headline="Trains run late", body_text="Filler sentence number 0 about nothing much. Filler sentence number 1 about nothing much. Filler sentence number 2 about nothing much. Filler sentence number 3 about nothing much. Filler sentence number 4 about nothing much. Filler sentence number 5 about nothing much. Filler sentence number 6 about nothing much. Filler sentence number 7 about nothing much. Filler sentence number 8 about nothing much. Filler sentence number 9 about nothing much. The ferry was late today.")
 ARTS_ONCE = {"a1": ART_ONCE}
 
 
 class FactsAndImportance(unittest.TestCase):
-    def test_dictionary_only_clue_is_rejected(self):
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "A boat that carries people",
-                                        "article_id": "a1", "fact_quotes": [FACT], "kind": "word"}]},
-            judge=lambda p: {"results": [{"i": 0, "verdict": "dictionary", "quote": ""}]},
-            solutions={})
-        accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
-        self.assertEqual(accepted, [])
-        self.assertEqual(dropped[0]["stage"], "judge")
-        self.assertIn("dictionary definition", dropped[0]["reason"])
 
     def test_dictionary_clue_passes_when_judge_says_ok(self):
         reasons = creator.judge_reasons([item("FERRY", "A boat that carries people")], ARTS,
@@ -225,15 +161,6 @@ class FactsAndImportance(unittest.TestCase):
         self.assertEqual(kind, "clue")
         self.assertIn("fact quote", reason)
 
-    def test_made_up_fact_quote_is_dropped_after_rewrite(self):
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat", "article_id": "a1",
-                                        "fact_quotes": ["The ferry was painted purple."], "kind": "word"}]},
-            solutions={})
-        accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
-        self.assertEqual(accepted, [])
-        self.assertEqual(dropped[0]["stage"], "code")
-        self.assertIn("fact quote", dropped[0]["reason"])
 
     def test_answer_only_in_passing_is_rejected_by_code(self):
         kind, reason = creator.code_check(item("FERRY", "Boat"), ARTS_ONCE, set())
@@ -244,15 +171,6 @@ class FactsAndImportance(unittest.TestCase):
         art = dict(ART_ONCE, headline="Ferry service resumes")
         self.assertTrue(creator.important_word("FERRY", art))
 
-    def test_unimportant_answer_is_rejected_by_judge(self):
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat", "article_id": "a1",
-                                        "fact_quotes": [FACT], "kind": "word"}]},
-            judge=lambda p: {"results": [{"i": 0, "verdict": "unimportant", "quote": ""}]},
-            solutions={})
-        accepted, dropped = creator.process_topic("sports", [ART], set(), fake)
-        self.assertEqual(accepted, [])
-        self.assertIn("not important", dropped[0]["reason"])
 
     def test_cache_depends_on_stage_and_prompt(self):
         import tempfile as tf
@@ -757,16 +675,6 @@ class PeopleKindsAndQuotes(unittest.TestCase):
         w = item("FERRY", "Boat seen by Captain Moss", fact_quotes=[FACT])
         self.assertIsNone(creator.clue_problem(w, ART))
 
-    def test_missing_number_sends_clue_to_rewrite_in_process_topic(self):
-        fake = FakeGemini(
-            words=lambda p: {"words": [{"answer": "FERRY", "clue": "Boat built in 2015",
-                                        "article_id": "a1", "kind": "word",
-                                        "fact_quotes": [FACT]}]},
-            solutions={"Rewritten clue": ["BARGE"]})
-        accepted, dropped = creator.process_topic("sports", [ART_YEAR], set(), fake)
-        self.assertEqual(dropped, [])
-        self.assertEqual(accepted[0]["clue"], "Rewritten clue")
-        self.assertEqual(fake.calls["rewrite"], 1)
 
     def test_prompt_asks_for_24_entries_with_at_least_10_of_each_source(self):
         p = creator.answers_prompt("sports", [ART])
@@ -933,29 +841,7 @@ class CopyAndExamples(unittest.TestCase):
 
 
 class TypeRoundsAndSensitive(unittest.TestCase):
-    def test_headline_words_are_the_day_words_of_4_to_9_letters(self):
-        words = creator.headline_words(["Ferry crew cheer", "Sixty litres of custard"])
-        self.assertIn("FERRY", words)
-        self.assertIn("CUSTARD", words)
-        self.assertIn("LITRES", words)
-        self.assertNotIn("OF", words)
 
-    def test_short_types_lists_article_only_first_and_counts_by_answer(self):
-        heads = ["Ferry crew cheer at harbour"]
-        acc = [item("FERRY", "Boat")]
-        self.assertEqual(creator.type_counts(acc, heads), {"headline": 1, "article_only": 0})
-        self.assertEqual(creator.short_types(acc, heads), ["article_only", "headline"])
-        four = [item(a, "x") for a in ("ALPHA", "BRAVO", "CHARLIE", "DELTA")]
-        self.assertEqual(creator.short_types(four, []), ["headline"])
-
-    def test_a_word_of_the_other_type_is_kept_not_thrown_away(self):
-        # FERRY is in the headline (a headline word); a round no longer drops the other type
-        fake = FakeGemini(words=lambda p: {"words": [
-            {"answer": "FERRY", "clue": "Boat", "article_id": "a1", "source": "article",
-             "kind": "word", "fact_quotes": [FACT]}]})
-        acc, drp = creator.process_topic("sports", [ART], set(), fake, headlines=["Ferry crew cheer"])
-        self.assertEqual([w["answer"] for w in acc], ["FERRY"])
-        self.assertFalse([d for d in drp if "type" in d["stage"]])
 
     def test_sensitive_clues_are_rewritten_once_then_rejected_like_war(self):
         self.assertEqual(creator.clue_check("CANCER", "Hamstring injury keeps him out")[0], "clue")

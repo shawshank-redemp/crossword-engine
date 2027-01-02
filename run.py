@@ -132,7 +132,6 @@ def run_final(date, name, out, ask, news_dir, mem_path, seeds=creator.SEEDS):
 
 
 COMPARE_TOP = 10          # each side plays its best this many grids of each day
-LAST_ALLOWED_DATE = "2026-12-25"   # never a later news date (the December 26 to 30 rounds are off)
 
 
 def puzzle_from_grid(date, g, name):
@@ -162,15 +161,13 @@ def compare_metrics(scores):
 
 
 def parse_pools(pairs):
-    """'DATE=FOLDER' pairs -> [(date, folder)]. Refuses any date on or after LAST_ALLOWED_DATE + 1."""
+    """'DATE=FOLDER' pairs -> [(date, folder)]. Each DATE must be a real calendar date (YYYY-MM-DD)."""
     out = []
     for item in pairs:
         if "=" not in item:
             raise SystemExit(f"--pools needs DATE=FOLDER pairs, got {item!r}")
         date, folder = item.split("=", 1)
         dt.date.fromisoformat(date)
-        if date > LAST_ALLOWED_DATE:
-            raise SystemExit(f"{date} is after {LAST_ALLOWED_DATE}: that news is not used")
         out.append((date, folder))
     return out
 

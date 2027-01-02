@@ -454,11 +454,6 @@ def solve_prompt(items, arts_by_id, headlines=None):
     return f"{SOLVE_RULES}\n\n{lines}"
 
 
-def _articles_used(items, arts_by_id):
-    ids = sorted({c["article_id"] for c in items})
-    return article_block([arts_by_id[i] for i in ids])
-
-
 def rewrite_prompt(items, arts_by_id):
     lines = "\n".join(f"ITEM i={i} article_id={c['article_id']} CLUE: {c['clue']} ANSWER: {c['answer']} "
                       f"PROBLEM: {c['problem']} SOURCE: {c.get('source', 'article')}"
@@ -971,17 +966,6 @@ def finalize(cands, arts_by_id):
     return accepted, dropped
 
 
-def process_topic(topic, arts, taken_before, ask, avoid=(), headlines=(), tips=()):
-    """One topic in one go (the checks are the same as in run): generate, check, repair, finalize.
-    Returns (accepted, dropped)."""
-    arts_by_id = {a["id"]: a for a in arts}
-    cands, dropped = generate_candidates(topic, arts, taken_before, ask, avoid, tips)
-    review(cands, arts_by_id, ask, headlines)
-    repair(cands, arts_by_id, ask, headlines)
-    accepted, more = finalize(cands, arts_by_id)
-    return accepted, dropped + more
-
-
 def limit_people(accepted):
     """At most half of a topic's answers are public people. Extra ones are dropped, last first."""
     kept, extra = list(accepted), []
@@ -1165,25 +1149,12 @@ def pick_best(grids, prefer_box=None):
 
 # ---------- the whole run ----------
 
-def headline_words(headlines):
-    """Every capitalised-free word of 4 to 9 letters in the day's headlines, as capitals."""
-    words = set()
-    for h in headlines:
-        words |= {w.upper() for w in re.findall(r"[A-Za-z]{4,9}", h)}
-    return sorted(words)
-
 
 def type_counts(accepted, headlines):
     counts = {"headline": 0, "article_only": 0}
     for w in accepted:
         counts[clue_type(w["answer"], headlines)] += 1
     return counts
-
-
-def short_types(accepted, headlines):
-    """Types with fewer than MIN_PER_TYPE words, article_only first (it is the harder one)."""
-    counts = type_counts(accepted, headlines)
-    return [t for t in ("article_only", "headline") if counts[t] < MIN_PER_TYPE[t]]
 
 
 def load_day(date_str, news_dir=NEWS_DIR):

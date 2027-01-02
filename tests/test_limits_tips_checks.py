@@ -137,17 +137,6 @@ class PerTypeMinimums(unittest.TestCase):
     def test_five_headline_and_four_article_only(self):
         self.assertEqual(creator.MIN_PER_TYPE, {"headline": 5, "article_only": 4})
 
-    def test_a_topic_with_four_headline_words_is_still_short(self):
-        accepted = [{"answer": "WORD", "topic": "sports", "source": "headline"}] * 4
-        with mock.patch.object(creator, "type_counts",
-                               return_value={"headline": 4, "article_only": 4}):
-            self.assertEqual(creator.short_types(accepted, []), ["headline"])
-
-    def test_four_article_only_is_enough_when_headline_is_met(self):
-        with mock.patch.object(creator, "type_counts",
-                               return_value={"headline": 5, "article_only": 4}):
-            self.assertEqual(creator.short_types([], []), [])
-
 
 class OpenBookPrompt(unittest.TestCase):
     def item(self, answer, clue, source, article_id="a1"):

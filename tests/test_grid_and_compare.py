@@ -145,14 +145,15 @@ class ComparePieces(unittest.TestCase):
     def test_metrics_with_no_scores(self):
         self.assertIsNone(run.compare_metrics([])["share_5_or_6"])
 
-    def test_dates_after_the_limit_are_refused(self):
-        with self.assertRaises(SystemExit):
-            run.parse_pools(["2026-12-26=practice3"])
-        with self.assertRaises(SystemExit):
-            run.parse_pools(["2027-01-01=practice3"])
+    def test_the_final_days_and_later_dates_are_not_refused(self):
+        pairs = ["2026-12-26=pool_folder", "2026-12-31=pool_folder", "2027-01-01=pool_folder",
+                 "2027-01-02=pool_folder"]
+        self.assertEqual([d for d, _ in run.parse_pools(pairs)],
+                         ["2026-12-26", "2026-12-31", "2027-01-01", "2027-01-02"])
 
-    def test_a_day_inside_the_limit_is_allowed(self):
-        self.assertEqual(run.parse_pools(["2026-12-25=practice3"]), [("2026-12-25", "practice3")])
+    def test_a_date_that_is_not_a_date_is_refused(self):
+        with self.assertRaises(ValueError):
+            run.parse_pools(["2026-13-01=pool_folder"])
 
     def test_pairs_need_an_equals_sign(self):
         with self.assertRaises(SystemExit):
@@ -218,6 +219,84 @@ class CompareRun(unittest.TestCase):
         empty = learn.new_memory()["chances"]
         self.assertEqual(creator.chance(empty, creator.FANS[0], creator.TOPICS[0], learn.TYPES[0]),
                          creator.DEFAULT_CHANCE)
+
+
+class DatesNotBlocked(unittest.TestCase):
+    """The default rounds, --final, --untrained and --compare on the final days (2026-12-31 to
+    2027-01-02) are not refused by any date rule. Gemini, Ollama, the player and the grid builder
+    are faked, and no news file is read: the news folder is empty."""
+    FINAL_DAYS = ["2026-12-31", "2027-01-01", "2027-01-02"]
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.news = os.path.join(self.tmp, "news")          # empty on purpose
+        os.makedirs(self.news)
+        self.pools = os.path.join(self.tmp, "pools")
+        os.makedirs(self.pools)
+        pool = [entry(f"WORD{i}", f"clue {i}", f"a{i}", topic=creator.TOPICS[i % len(creator.TOPICS)],
+                      type_=learn.TYPES[i % len(learn.TYPES)]) for i in range(8)]
+        for w in pool:
+            w.update(kind="headline", fact_quotes=["q"], source_title="t", source_url="u")
+        for day in self.FINAL_DAYS:
+            with open(os.path.join(self.pools, f"{day}.details.json"), "w", encoding="utf-8") as f:
+                json.dump({"pool": pool}, f)
+        self.memory_path = os.path.join(self.tmp, "memory.json")
+        with open(self.memory_path, "w", encoding="utf-8") as f:
+            json.dump(learn.new_memory(), f)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def call(self, argv):
+        return run.main(argv, ask=lambda *a, **k: None, ollama=lambda *a, **k: None, news_dir=self.news,
+                        seeds=range(30))
+
+    def test_the_default_rounds_are_not_refused(self):
+        with mock.patch.object(run, "run_rounds", return_value=0) as rounds:
+            self.assertEqual(self.call(["--out", self.tmp]), 0)
+        self.assertEqual(rounds.call_args[0][0], run.DEFAULT_DATES)
+
+    def test_final_puzzles_on_the_three_final_days_are_not_refused(self):
+        for i, day in enumerate(self.FINAL_DAYS, 1):
+            with mock.patch.object(run, "run_final", return_value=0) as final:
+                self.assertEqual(self.call(["--out", self.tmp, "--final", day, f"final-{i}"]), 0)
+            self.assertEqual(final.call_args[0][0], day)
+            self.assertEqual(final.call_args[0][1], f"final-{i}")
+
+    def test_untrained_puzzles_on_the_final_days_are_not_refused(self):
+        for i, day in enumerate(self.FINAL_DAYS, 1):
+            with mock.patch.object(run, "run_final", return_value=0) as final:
+                self.assertEqual(self.call(["--out", self.tmp, "--untrained", day, f"untrained-{i}"]), 0)
+            self.assertEqual(final.call_args[0][0], day)
+
+    def test_compare_on_the_three_final_days_runs_trained_vs_empty(self):
+        out = os.path.join(self.tmp, "comparison")
+        pairs = [f"{day}={self.pools}" for day in self.FINAL_DAYS]
+        played = []
+
+        def fake_play(date, ask=None, puzzle_dir=None, news_dir=None):
+            played.append(date)
+            return {"plays": [{"persona": p, "words_solved": 5} for p in creator.FANS]}, {}
+
+        def fake_grids(pool, seeds, target=None):
+            grids = []
+            for seed in range(30):
+                words = [dict(w, id=w["answer"].lower(), direction="across", row=0, col=0)
+                         for w in pool[: 4 + seed % 5]]
+                grids.append({"seed": seed, "grid": [], "words": words, "crossings": seed % 3})
+            return grids, {}
+
+        with mock.patch.object(creator, "build_all_grids", side_effect=fake_grids), \
+                mock.patch.object(creator, "choose_grids", side_effect=lambda g: (g, "rule")), \
+                mock.patch.object(player, "play_day", side_effect=fake_play):
+            code = self.call(["--compare", "--memory", self.memory_path, "--pools", *pairs, "--out", out])
+        self.assertEqual(code, 0)
+        with open(os.path.join(out, "comparison.json"), encoding="utf-8") as f:
+            result = json.load(f)
+        self.assertEqual(result["summary"]["trained"]["puzzles"], 30)     # 10 grids x 3 days
+        self.assertEqual(result["summary"]["untrained"]["puzzles"], 30)
+        self.assertEqual(sorted(set(played)), self.FINAL_DAYS)
+        self.assertEqual(result["exploration"], "off")
 
 
 if __name__ == "__main__":

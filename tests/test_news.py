@@ -64,26 +64,6 @@ class DateRule(unittest.TestCase):
         self.assertIsNone(news.day_rule_error(d(2027, 1, 2), final=True))
 
 
-class TopicMapping(unittest.TestCase):
-    def test_sections_map_to_topics(self):
-        self.assertEqual(news.topic_for_section("sport"), "sports")
-        self.assertEqual(news.topic_for_section("football"), "sports")
-        self.assertEqual(news.topic_for_section("film"), "entertainment")
-        self.assertEqual(news.topic_for_section("music"), "entertainment")
-        self.assertEqual(news.topic_for_section("tv-and-radio"), "entertainment")
-        self.assertEqual(news.topic_for_section("politics"), "current_affairs")
-        self.assertEqual(news.topic_for_section("business"), "current_affairs")
-        self.assertEqual(news.topic_for_section("technology"), "current_affairs")
-        self.assertEqual(news.topic_for_section("world"), "current_affairs")
-
-    def test_culture_is_fallback_only(self):
-        self.assertIsNone(news.topic_for_section("culture"))
-        self.assertEqual(news.ENTERTAINMENT_FALLBACK, ["culture"])
-
-    def test_unknown_section_has_no_topic(self):
-        self.assertIsNone(news.topic_for_section("lifeandstyle"))
-
-
 class Tone(unittest.TestCase):
     def test_tone_is_read_from_tags(self):
         self.assertEqual(news.tone_of(item("t1", "sport", "Story", tone="matchreports")),

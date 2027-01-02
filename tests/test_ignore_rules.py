@@ -19,10 +19,14 @@ class IgnoreRules(unittest.TestCase):
     def test_training_folder_is_not_ignored_so_the_log_can_be_shared(self):
         self.assertFalse(any(line.rstrip("/") == "training" for line in ignore_lines()))
 
-    def test_practice_and_news_stay_ignored(self):
-        for name in ("practice/", "practice2/", "practice3/", "practice4/", "practice5/", "practice6/",
-                     "practice7/", "practice3_rebuilt/", "comparison/", "news/", "cache/", ".env"):
+    def test_practice_comparison_and_puzzle_folders_stay_ignored(self):
+        for name in ("practice*/", "comparison*/", "puzzles/", "news/", "cache/", ".env"):
             self.assertIn(name, ignore_lines())
+
+    def test_the_single_folder_lines_it_replaces_are_gone(self):
+        for name in ("practice/", "practice2/", "practice3/", "practice4/", "practice5/", "practice6/",
+                     "practice7/", "practice3_rebuilt/", "comparison/"):
+            self.assertNotIn(name, ignore_lines())
 
 
 if __name__ == "__main__":
