@@ -997,6 +997,25 @@ def limit_people(accepted):
                                  "mix"))
 
 
+def named_child(answer, text):
+    """True if the text gives this person an age under 18: 'Ana Lee, 11,' or '11-year-old Ana Lee'."""
+    name, age = re.escape(answer), r"(?:[1-9]|1[0-7])"
+    return bool(re.search(rf"\b{name}\b(?:\s+[A-Z][\w'-]+){{0,2}},\s+(?:aged\s+)?{age}\s*[,.)]", text, re.IGNORECASE) or
+                re.search(rf"\b{age}[- ]year[- ]old\s+(?:[\w'-]+\s+){{0,3}}{name}\b", text, re.IGNORECASE))
+
+
+def drop_children(accepted, arts_by_id):
+    """Code check behind the 'no children' rule: a person whose article gives an age under 18."""
+    kept, dropped = [], []
+    for c in accepted:
+        art = arts_by_id.get(c["article_id"])
+        if art and c["kind"] == PUBLIC_PERSON and named_child(c["answer"], fold(article_text(art))):
+            dropped.append(drop_record(c, "the person is a child", "code"))
+        else:
+            kept.append(c)
+    return kept, dropped
+
+
 # ---------- word types ----------
 
 def clue_type(answer, headlines):
@@ -1323,8 +1342,9 @@ def run(date_str, ask, news_dir=NEWS_DIR, out_dir=PUZZLE_DIR, memory_path=MEMORY
 
     shortages, accepted = {}, []
     for topic in TOPICS:
-        acc, too_many = limit_people(by_topic[topic])
-        dropped += too_many
+        acc, children = drop_children(by_topic[topic], {a["id"]: a for a in articles})
+        acc, too_many = limit_people(acc)
+        dropped += children + too_many
         counts = type_counts(acc, headlines)
         shortages[topic] = {t: MIN_PER_TYPE[t] - n for t, n in counts.items() if n < MIN_PER_TYPE[t]}
         if shortages[topic]:
@@ -1335,7 +1355,9 @@ def run(date_str, ask, news_dir=NEWS_DIR, out_dir=PUZZLE_DIR, memory_path=MEMORY
         raise CreatorError(f"only {len(accepted)} usable words; a grid needs {WORDS_IN_GRID}.{why}")
 
     for w in accepted:
-        w["type"] = clue_type(w["answer"], headlines)
+        # the type the memory learns: a word counts as "headline" only if it is in the headline of
+        # its OWN story. In another story's headline, the clue does not lead a fan to it.
+        w["type"] = clue_type(w["answer"], [w["source_title"]])
 
     grid_started = time.monotonic()
     grids, grid_stats = build_all_grids(accepted, seeds, target=GRID_TARGET)
