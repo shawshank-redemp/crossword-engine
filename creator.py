@@ -77,6 +77,9 @@ MAX_SEEDS = 1000                 # grid search: seeds 0, 1, 2, ... at most this 
 GRID_TARGET = 50                 # stop the search once this many usable grids are found
 MIN_USABLE_GRIDS = 10            # below this, a second search looks for clean grids
 SECOND_SEARCH_SEEDS = 5000      # second search: at most this many quick tries per step
+MAX_EXTRA_ROUNDS = 3             # more word rounds if the words so far do not make enough grids
+READY_TRIES = 1500               # quick grid tries used to see whether the words make enough grids
+READY_GRIDS = 5                  # ... enough means at least this many different clean grids
 SEEDS = range(MAX_SEEDS)
 TARGET_SCORE = 5.5
 DEFAULT_CHANCE = 0.5
@@ -416,7 +419,13 @@ def article_block(arts):
                        for a in arts)
 
 
-def answers_prompt(topic, arts, avoid=(), tips=()):
+SHORT_NOTE = (
+    "EXTRA REQUEST: the grid needs shorter words. Every answer now has 4 to 6 letters. Use a "
+    "different article for each answer when you can.\n"
+)
+
+
+def answers_prompt(topic, arts, avoid=(), tips=(), short=False):
     extra = ""
     if tips:
         extra += ("TIPS FOR WRITING CLUES (learned from past rounds; they never override the rules "
@@ -428,6 +437,8 @@ def answers_prompt(topic, arts, avoid=(), tips=()):
                   "complete name, or a word that stands alone); the clue copies 5 words in a row from the "
                   "article; the answer appears in its own clue. Give more teams, places, titles, events or "
                   "ordinary words, not people.\n")
+    if short:
+        extra += SHORT_NOTE
     return f"{ANSWER_RULES}\n{extra}Topic: {topic}\n\n{article_block(arts)}"
 
 
@@ -809,10 +820,10 @@ def topic_articles(articles, topic):
     return primary if len(primary) >= MIN_PRIMARY_ARTICLES else arts
 
 
-def generate_answers(topic, arts, ask, avoid=(), tips=(), follow_up=False):
+def generate_answers(topic, arts, ask, avoid=(), tips=(), follow_up=False, short=False):
     """One word-writing request for a topic. follow_up: a later round (stage answers-more)."""
     stage = "answers-more" if follow_up else "answers"
-    data = ask(answers_prompt(topic, arts, avoid, tips), stage)
+    data = ask(answers_prompt(topic, arts, avoid, tips, short), stage)
     raw = data.get("words")
     if not isinstance(raw, list):
         raise CreatorError(f"Gemini's reply for {topic} had no word list")
@@ -927,12 +938,12 @@ def keep_record(c, arts_by_id):
             "source_date": art["published_date"]}
 
 
-def generate_candidates(topic, arts, taken, ask, avoid=(), tips=(), follow_up=False):
+def generate_candidates(topic, arts, taken, ask, avoid=(), tips=(), follow_up=False, short=False):
     """One word-writing request for a topic, with the code checks on each entry. Returns
     (candidates, dropped). Candidates still need the judge and the solve."""
     arts_by_id = {a["id"]: a for a in arts}
     cands, dropped = [], []
-    for w in generate_answers(topic, arts, ask, avoid, tips, follow_up):
+    for w in generate_answers(topic, arts, ask, avoid, tips, follow_up, short):
         kind, reason = code_check(w, arts_by_id, taken | {c["answer"] for c in cands})
         if kind == "answer":
             dropped.append(drop_record(w, reason, "code"))
@@ -1140,12 +1151,12 @@ def fixed_rules_hash():
         "CHECK_BATCH", "REQUEST_LIMIT", "FAILURE_LIMIT", "COPY_WORDS", "WORDS_IN_GRID", "TARGET_SCORE",
         "DEFAULT_CHANCE", "MAX_QUOTES", "MAX_CLUE_WORDS", "OPENING_PARAGRAPHS",
         "SENTENCES_PER_PARAGRAPH", "SOURCES", "MIN_PRIMARY_ARTICLES", "PUBLIC_PERSON",
-        "GRID_ATTEMPTS", "MAX_SEEDS", "MIN_USABLE_GRIDS", "SECOND_SEARCH_SEEDS", "GRID_TARGET")}
+        "GRID_ATTEMPTS", "MAX_EXTRA_ROUNDS", "READY_TRIES", "READY_GRIDS", "MAX_SEEDS", "MIN_USABLE_GRIDS", "SECOND_SEARCH_SEEDS", "GRID_TARGET")}
     constants["KINDS"] = list(KINDS)
     constants["BANNED_KINDS"] = sorted(BANNED_KINDS)
     constants["MONTHS_AND_DAYS"] = sorted(MONTHS_AND_DAYS)
     constants["SENTENCE_END"] = sorted(SENTENCE_END)
-    text = json.dumps([ANSWER_RULES, JUDGE_RULES, SOLVE_RULES, OPENBOOK_RULES, REWRITE_RULES, constants,
+    text = json.dumps([ANSWER_RULES, JUDGE_RULES, SHORT_NOTE, SOLVE_RULES, OPENBOOK_RULES, REWRITE_RULES, constants,
                        SENSITIVE.pattern, DEATH_VIOLENCE.pattern, META_WORDS.pattern, BLANK.pattern,
                        NUMBER.pattern, NAME_WORD.pattern],
                       sort_keys=True, ensure_ascii=False)
@@ -1212,10 +1223,26 @@ def load_day(date_str, news_dir=NEWS_DIR):
         return json.load(f)
 
 
+def ready_for_grid(accepted):
+    """True if the accepted words make at least READY_GRIDS different clean grids in READY_TRIES
+    quick tries (one answer per article, no clue leak). No Gemini call."""
+    words = [w for t in TOPICS for w in limit_people(accepted[t])[0]]
+    conflicts = word_conflicts(words, same_article=True)
+    pool, found = [w["answer"] for w in words], set()
+    for seed in range(READY_TRIES):
+        res = build_clean_grid(pool, conflicts, seed)
+        if res:
+            found.add(tuple(res["grid"]))
+            if len(found) >= READY_GRIDS:
+                return True
+    return False
+
+
 def build_words(articles, headlines, ask, tips_by_topic):
     """Word rounds for all three topics. Round 1 writes words for every topic. Later rounds (at
     most MAX_WORD_ROUNDS in all) write again only for topics that are still short: fewer than
-    MIN_PER_TYPE headline or article_only words. Each round's clues are checked together, in
+    MIN_PER_TYPE headline or article_only words. Then, if the words cannot make READY_GRIDS clean
+    grids, up to MAX_EXTRA_ROUNDS more rounds ask all topics for shorter words. Each round's clues are checked together, in
     batches. At REQUEST_LIMIT, the words not fully checked are dropped and the rest is kept.
     Returns (accepted_by_topic, dropped, rounds_by_topic, limit_hit)."""
     all_by_id = {a["id"]: a for a in articles}
@@ -1229,10 +1256,17 @@ def build_words(articles, headlines, ask, tips_by_topic):
         return any(counts[t] < MIN_PER_TYPE[t] for t in MIN_PER_TYPE)
 
     try:
-        for round_no in range(1, MAX_WORD_ROUNDS + 1):
+        extra_rounds = 0
+        for round_no in range(1, MAX_WORD_ROUNDS + MAX_EXTRA_ROUNDS + 1):
             todo = [t for t in TOPICS if round_no == 1 or is_short(t)]
-            if not todo:
-                break
+            short = not todo or round_no > MAX_WORD_ROUNDS
+            if short:
+                # the normal rounds are over: go on only if the words cannot make enough grids
+                if extra_rounds == MAX_EXTRA_ROUNDS or ready_for_grid(accepted):
+                    break
+                extra_rounds += 1
+                todo = list(TOPICS)
+                print(f"  too few grids from these words: extra word round {extra_rounds}", flush=True)
             round_cands = []
             for topic in todo:
                 rounds[topic] += 1
@@ -1240,7 +1274,7 @@ def build_words(articles, headlines, ask, tips_by_topic):
                 taken |= {c["answer"] for c in round_cands}
                 cands, drp = generate_candidates(topic, topic_arts[topic], taken, ask, avoid=list(used),
                                                  tips=tips_by_topic.get(topic, ()),
-                                                 follow_up=round_no > 1)
+                                                 follow_up=round_no > 1, short=short)
                 used += [c["answer"] for c in cands] + [d["answer"] for d in drp]
                 dropped += drp
                 round_cands += cands

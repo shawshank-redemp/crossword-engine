@@ -320,13 +320,19 @@ class GeminiRetries(unittest.TestCase):
 _SAVED_GAP = creator.MIN_GAP_SECONDS
 
 
+_SAVED_EXTRA = creator.MAX_EXTRA_ROUNDS
+
+
 def setUpModule():
     # The real 5 s gap would slow every fake call. The pacing test sets it back itself.
     creator.MIN_GAP_SECONDS = 0
+    # These tests cover the normal word rounds only; extra rounds have their own tests.
+    creator.MAX_EXTRA_ROUNDS = 0
 
 
 def tearDownModule():
     creator.MIN_GAP_SECONDS = _SAVED_GAP
+    creator.MAX_EXTRA_ROUNDS = _SAVED_EXTRA
 
 
 def _http_429(body):

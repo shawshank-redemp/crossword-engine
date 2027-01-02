@@ -154,5 +154,17 @@ class EveryCheckAgainAfterRewrite(unittest.TestCase):
         self.assertEqual(fake.calls["judge"], 1)                   # the rewrite never reached the judge
 
 
+_SAVED_EXTRA = creator.MAX_EXTRA_ROUNDS
+
+
+def setUpModule():
+    # These tests cover the normal word rounds only; extra rounds have their own tests.
+    creator.MAX_EXTRA_ROUNDS = 0
+
+
+def tearDownModule():
+    creator.MAX_EXTRA_ROUNDS = _SAVED_EXTRA
+
+
 if __name__ == "__main__":
     unittest.main()

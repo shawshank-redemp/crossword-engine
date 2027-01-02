@@ -309,5 +309,15 @@ class VagueVerdict(unittest.TestCase):
         self.assertIn("too vague", dropped[0]["reason"])
 
 
+def setUpModule():
+    """These tests cover the normal word rounds only; extra rounds have their own tests."""
+    global _extra
+    _extra, creator.MAX_EXTRA_ROUNDS = creator.MAX_EXTRA_ROUNDS, 0
+
+
+def tearDownModule():
+    creator.MAX_EXTRA_ROUNDS = _extra
+
+
 if __name__ == "__main__":
     unittest.main()
