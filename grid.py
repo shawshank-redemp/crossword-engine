@@ -216,3 +216,86 @@ def build_grid(words, seed=0, max_attempts=MAX_ATTEMPTS,
         return {"grid": rows, "words": entries}
 
     raise GridError(f"no grid found after {max_attempts} attempts for these words")
+
+
+# ---------- the second search: clean grids from a difficult word pool ----------
+
+def _fast_places(cells, remaining):
+    """Every legal placement that crosses a letter already on the grid, as
+    (distance from the grid edge, crossings, word, direction, row, col). cells: {(row, col): letter}."""
+    out = []
+    for word in remaining:
+        n = len(word)
+        for name, (dr, dc) in DIRS.items():
+            tried = set()
+            for i, ch in enumerate(word):
+                for (r, c), letter in cells.items():
+                    row, col = r - dr * i, c - dc * i
+                    if letter != ch or (row, col) in tried:
+                        continue
+                    tried.add((row, col))
+                    if not (_inside(row, col) and _inside(row + dr * (n - 1), col + dc * (n - 1))):
+                        continue
+                    if (row - dr, col - dc) in cells or (row + dr * n, col + dc * n) in cells:
+                        continue
+                    crossings = 0
+                    for k, other in enumerate(word):
+                        y, x = row + dr * k, col + dc * k
+                        if (y, x) in cells:
+                            if cells[y, x] != other:
+                                break
+                            crossings += 1
+                        elif (y + dc, x + dr) in cells or (y - dc, x - dr) in cells:
+                            break
+                    else:
+                        if crossings < n:
+                            line = row if name == "across" else col
+                            out.append((min(line, SIZE - 1 - line), crossings, word, name, row, col))
+    return out
+
+
+def build_clean_grid(words, conflicts, seed, node_budget=30):
+    """One quick try at a grid of 8 words in which no two words conflict, or None.
+
+    conflicts: {word: set of words that may not share a grid with it}. Conflicting words are left
+    out while searching, not after. Words near the edge are placed first, which leaves the middle
+    free. The same words, conflicts and seed always give the same result.
+    """
+    pool = clean_words(words)
+    if len(pool) < WORDS:
+        return None
+    rng = random.Random(seed)
+    budget = [node_budget]
+
+    def search(cells, count, remaining):
+        if count == WORDS:
+            return cells
+        if budget[0] <= 0 or count + len(remaining) < WORDS:
+            return None
+        budget[0] -= 1
+        places = _fast_places(cells, remaining)
+        rng.shuffle(places)
+        places.sort(key=lambda t: (t[0], -t[1]))
+        for _edge, _cross, word, name, row, col in places:
+            dr, dc = DIRS[name]
+            new = dict(cells)
+            for k, ch in enumerate(word):
+                new[row + dr * k, col + dc * k] = ch
+            rest = [w for w in remaining if w != word and w not in conflicts.get(word, ())]
+            found = search(new, count + 1, rest)
+            if found or budget[0] <= 0:
+                return found
+        return None
+
+    first = rng.choice(pool)
+    row, col = rng.randrange(SIZE), rng.randrange(SIZE - len(first) + 1)
+    cells = search({(row, col + k): ch for k, ch in enumerate(first)}, 1,
+                   [w for w in pool if w != first and w not in conflicts.get(first, ())])
+    if not cells:
+        return None
+    g = [[cells.get((r, c)) for c in range(SIZE)] for r in range(SIZE)]
+    entries = _entries(g)
+    answers = [e["answer"] for e in entries]
+    if len(entries) != WORDS or len(set(answers)) != WORDS or not set(answers) <= set(pool):
+        return None  # defensive: never return a grid that fails the checks
+    return {"grid": ["".join(ch or "#" for ch in line) for line in g], "words": entries}

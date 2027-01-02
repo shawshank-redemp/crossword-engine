@@ -25,7 +25,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-from grid import build_grid, GridError
+from grid import build_clean_grid, build_grid, GridError
 from news import TONE_NEWS, TONE_REVIEWS
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +75,8 @@ MIN_PRIMARY_ARTICLES = 3   # below this, a topic also gets feature articles
 WORDS_IN_GRID = 8
 MAX_SEEDS = 1000                 # grid search: seeds 0, 1, 2, ... at most this many
 GRID_TARGET = 50                 # stop the search once this many usable grids are found
+MIN_USABLE_GRIDS = 10            # below this, a second search looks for clean grids
+SECOND_SEARCH_SEEDS = 5000      # second search: at most this many quick tries per step
 SEEDS = range(MAX_SEEDS)
 TARGET_SCORE = 5.5
 DEFAULT_CHANCE = 0.5
@@ -1039,6 +1041,13 @@ def build_all_grids(words, seeds, target=None):
     by_answer = {w["answer"]: w for w in words}
     grids, seen = [], set()
     failures = repeats = tried = 0
+
+    def as_grid(res, seed):
+        placed = [dict(by_answer[e["answer"]], id=e["id"], direction=e["direction"],
+                       row=e["row"], col=e["col"]) for e in res["words"]]
+        return {"seed": seed, "grid": res["grid"], "words": placed,
+                "crossings": count_crossings(res["words"])}
+
     usable = 0
     for seed in seeds:
         tried += 1
@@ -1052,20 +1061,46 @@ def build_all_grids(words, seeds, target=None):
             repeats += 1
             continue
         seen.add(key)
-        placed = [dict(by_answer[e["answer"]], id=e["id"], direction=e["direction"],
-                       row=e["row"], col=e["col"]) for e in res["words"]]
-        grids.append({"seed": seed, "grid": res["grid"], "words": placed,
-                      "crossings": count_crossings(res["words"])})
+        grids.append(as_grid(res, seed))
         if target is not None:
             usable = len(choose_grids(grids)[0])
             if usable >= target:
                 break
-    if target is None:
-        usable = len(choose_grids(grids)[0])
+    usable = len(choose_grids(grids)[0])
+    second = 0
+    if target is not None and usable < MIN_USABLE_GRIDS:
+        # one answer per article first; if that gives nothing, only clue leaks are ruled out
+        for same_article in (True, False):
+            conflicts = word_conflicts(words, same_article)
+            for seed in range(min(SECOND_SEARCH_SEEDS, 5 * tried)):
+                second += 1
+                res = build_clean_grid(pool, conflicts, seed)
+                if res is None or tuple(res["grid"]) in seen:
+                    continue
+                seen.add(tuple(res["grid"]))
+                grids.append(as_grid(res, MAX_SEEDS + second))
+                usable = len(choose_grids(grids)[0])
+                if usable >= target:
+                    break
+            if usable:
+                break
     stats = {"seeds_tried": tried, "grid_failures": failures, "repeats_skipped": repeats,
              "unique_grids": len(grids), "usable_grids": usable, "target_usable": target,
-             "max_seeds": MAX_SEEDS}
+             "max_seeds": MAX_SEEDS, "second_search_tries": second}
     return grids, stats
+
+
+def word_conflicts(words, same_article):
+    """{answer: answers that may not share a grid with it}: one is in the other's clue, or (with
+    same_article) both come from one news article."""
+    out = {w["answer"]: set() for w in words}
+    for a in words:
+        for b in words:
+            if a is not b and (clue_leak([a, b]) or
+                               (same_article and a["article_id"] == b["article_id"])):
+                out[a["answer"]].add(b["answer"])
+                out[b["answer"]].add(a["answer"])
+    return out
 
 
 # ---------- memory and scoring ----------
@@ -1105,7 +1140,7 @@ def fixed_rules_hash():
         "CHECK_BATCH", "REQUEST_LIMIT", "FAILURE_LIMIT", "COPY_WORDS", "WORDS_IN_GRID", "TARGET_SCORE",
         "DEFAULT_CHANCE", "MAX_QUOTES", "MAX_CLUE_WORDS", "OPENING_PARAGRAPHS",
         "SENTENCES_PER_PARAGRAPH", "SOURCES", "MIN_PRIMARY_ARTICLES", "PUBLIC_PERSON",
-        "GRID_ATTEMPTS", "MAX_SEEDS", "GRID_TARGET")}
+        "GRID_ATTEMPTS", "MAX_SEEDS", "MIN_USABLE_GRIDS", "SECOND_SEARCH_SEEDS", "GRID_TARGET")}
     constants["KINDS"] = list(KINDS)
     constants["BANNED_KINDS"] = sorted(BANNED_KINDS)
     constants["MONTHS_AND_DAYS"] = sorted(MONTHS_AND_DAYS)
